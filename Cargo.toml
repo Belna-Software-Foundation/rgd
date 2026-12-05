@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[workspace]
+resolver = "3"
+members = ["crates/rgd-core", "crates/rgd", "crates/rgctl", "crates/rgd-probe"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Belna-Software-Foundation/rgd"
+
+[workspace.dependencies]
+# All planned crates are pinned here at the release current on 2026-12-05.
+# Member crates opt in with `<crate>.workspace = true` when they use one.
+rgd-core = { path = "crates/rgd-core" }
+
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+nix = { version = "0.32.0", features = ["socket", "fs", "time", "mman"] }
+sd-notify = "0.5.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = [
+  "rt", "macros", "time", "sync", "signal", "fs", "io-util",
+] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+xattr = "1.7.0"
+zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+# Document everything: public items here, private ones via clippy below.
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.cargo]
+# Crates are pinned up front; tokio, zbus, tracing*, toml, xattr and
+# sd-notify get their first users with the observer. Remove this then.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+missing_docs_in_private_items = "warn"
+
+[profile.release]
+lto = "thin"

@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# House style: 2-space indents, 80 columns.
+tab_spaces = 2
+max_width = 80

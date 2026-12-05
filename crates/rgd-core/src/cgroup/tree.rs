@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Locating cgroups: our own, a PID's, and the user manager's subtree.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Mount point of the unified cgroup v2 hierarchy.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// Parse the contents of `/proc/<pid>/cgroup` and return the cgroup v2 path
+/// (relative to the hierarchy root, with a leading `/`).
+///
+/// Only the unified `0::` entry counts; v1 entries are ignored.
+pub fn parse_proc_cgroup(contents: &str) -> Option<&str> {
+  contents
+    .lines()
+    .find_map(|l| l.strip_prefix("0::"))
+    .map(str::trim_end)
+}
+
+/// Absolute cgroupfs path of a process's cgroup.
+pub fn pid_cgroup(pid: u32) -> io::Result<PathBuf> {
+  read_cgroup_file(Path::new(&format!("/proc/{pid}/cgroup")))
+}
+
+/// Absolute cgroupfs path of the calling process's cgroup.
+pub fn own_cgroup() -> io::Result<PathBuf> {
+  read_cgroup_file(Path::new("/proc/self/cgroup"))
+}
+
+/// Read a `/proc/<pid>/cgroup` file and turn its v2 entry into an absolute
+/// cgroupfs path.
+fn read_cgroup_file(path: &Path) -> io::Result<PathBuf> {
+  let contents = std::fs::read_to_string(path)?;
+  let rel = parse_proc_cgroup(&contents).ok_or_else(|| {
+    io::Error::new(
+      io::ErrorKind::InvalidData,
+      format!("no cgroup v2 entry in {}", path.display()),
+    )
+  })?;
+
+  Ok(Path::new(CGROUP_ROOT).join(rel.trim_start_matches('/')))
+}
+
+/// Given an absolute cgroupfs path somewhere inside a user manager's subtree,
+/// return the `user@UID.service` directory.
+///
+/// Returns `None` when the path is not under a user manager (for example a
+/// process in `session-N.scope` or in `system.slice`).
+pub fn user_manager_root(path: &Path) -> Option<PathBuf> {
+  let mut out = PathBuf::new();
+
+  for comp in path.components() {
+    out.push(comp);
+
+    let name = comp.as_os_str().to_str().unwrap_or_default();
+
+    if name.starts_with("user@") && name.ends_with(".service") {
+      return Some(out);
+    }
+  }
+
+  None
+}
+
+/// Tests for cgroup path discovery.
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The `0::` entry is returned without its prefix.
+  #[test]
+  fn parses_unified_entry() {
+    let c = "0::/user.slice/user-1000.slice/user@1000.service/\
+             app.slice/app-x.scope\n";
+
+    assert_eq!(
+      parse_proc_cgroup(c),
+      Some(
+        "/user.slice/user-1000.slice/user@1000.service/app.slice/app-x.scope"
+      )
+    );
+  }
+
+  /// Legacy v1 lines are skipped; a file with only v1 lines yields nothing.
+  #[test]
+  fn ignores_v1_entries() {
+    let c = "12:pids:/user.slice\n1:name=systemd:/user.slice\n0::/init.scope\n";
+
+    assert_eq!(parse_proc_cgroup(c), Some("/init.scope"));
+    assert_eq!(parse_proc_cgroup("12:pids:/user.slice\n"), None);
+  }
+
+  /// A path deep inside the user manager resolves to `user@UID.service`.
+  #[test]
+  fn finds_user_manager() {
+    let p = Path::new(
+      "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/\
+       session.slice/x.service",
+    );
+
+    assert_eq!(
+      user_manager_root(p).unwrap(),
+      Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service")
+    );
+  }
+
+  /// Logind session scopes and system services are outside any user manager.
+  #[test]
+  fn no_user_manager_outside_subtree() {
+    let p =
+      Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/session-2.scope");
+
+    assert_eq!(user_manager_root(p), None);
+    assert_eq!(
+      user_manager_root(Path::new("/sys/fs/cgroup/system.slice")),
+      None
+    );
+  }
+}

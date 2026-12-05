@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Optional: enable io.cost on the disk holding / so IOWeight means
+# something. With the NVMe default scheduler "none", I/O weights do nothing
+# without io.cost or BFQ. Uses the kernel's default cost model; ctrl=auto
+# lets the kernel pick the QoS parameters.
+#
+# The disk is found with `lsblk -s` (the device under / and its parents),
+# taking the first of type "disk", so partitions, LUKS and LVM all resolve
+# to the physical disk. `$$` is a literal `$` for the shell.
+[Unit]
+Description=Enable io.cost on the root disk (rgd)
+Documentation=https://docs.kernel.org/admin-guide/cgroup-v2.html#io
+DefaultDependencies=no
+After=local-fs.target
+Before=user.slice
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '\
+  dev=$$(lsblk -snro TYPE,MAJ:MIN "$$(findmnt -nvo SOURCE /)" \
+    | grep -m1 "^disk " | cut -d" " -f2) \
+  && [ -n "$$dev" ] \
+  && echo "$$dev enable=1 ctrl=auto" > /sys/fs/cgroup/io.cost.qos'
+ExecStop=/bin/sh -c '\
+  dev=$$(lsblk -snro TYPE,MAJ:MIN "$$(findmnt -nvo SOURCE /)" \
+    | grep -m1 "^disk " | cut -d" " -f2) \
+  && [ -n "$$dev" ] \
+  && echo "$$dev enable=0" > /sys/fs/cgroup/io.cost.qos'
+
+[Install]
+WantedBy=multi-user.target
