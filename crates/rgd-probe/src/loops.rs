@@ -92,7 +92,7 @@ pub fn create_data_file(path: &Path, len: usize, rng: &mut Rng) -> Result<()> {
   Ok(())
 }
 
-/// **wakeup**: `clock_nanosleep(TIMER_ABSTIME)` on a 1 ms absolute schedule
+/// `clock_nanosleep(TIMER_ABSTIME)` on a 1 ms absolute schedule
 /// with 1 ns timer slack.
 ///
 /// Latency is measured against the *scheduled* deadline. Every deadline
@@ -244,7 +244,7 @@ pub fn fault_setup(
   })
 }
 
-/// **fault**: every 10 ms, touch 16 random pages of the working set and
+/// Every 10 ms, touch 16 random pages of the working set and
 /// record the slowest touch. Anonymous pages are written so they stay
 /// dirty; file pages are read. Sees reclaim, refault and swap-in stalls.
 pub fn fault(
@@ -297,11 +297,20 @@ pub struct IoSetup {
 
   /// Its length in [`BLOCK`]s.
   blocks: u64,
+
+  /// Time between reads, ms.
+  interval_ms: u64,
 }
 
-/// Create the io loop's file and reopen it with O_DIRECT. Fails early if
-/// the filesystem doesn't support O_DIRECT reads.
-pub fn io_setup(dir: &Path, len: usize, rng: &mut Rng) -> Result<IoSetup> {
+/// Create the io loop's file and reopen it with O_DIRECT, to read every
+/// `interval_ms`. Fails early if the filesystem doesn't support O_DIRECT
+/// reads.
+pub fn io_setup(
+  dir: &Path,
+  len: usize,
+  interval_ms: u64,
+  rng: &mut Rng,
+) -> Result<IoSetup> {
   let len = (len / BLOCK).max(1) * BLOCK;
   let path = dir.join("io.dat");
 
@@ -322,6 +331,7 @@ pub fn io_setup(dir: &Path, len: usize, rng: &mut Rng) -> Result<IoSetup> {
   Ok(IoSetup {
     file,
     blocks: (len / BLOCK) as u64,
+    interval_ms,
   })
 }
 
@@ -350,9 +360,9 @@ impl AlignedBlock {
   }
 }
 
-/// **io**: every 100 ms a random 4 KiB O_DIRECT read; once a second a
-/// 4 KiB O_DIRECT write plus `fdatasync`. Each records the operation's own
-/// time.
+/// A random 4 KiB O_DIRECT read every `interval_ms` (default
+/// 100 ms); about once a second, a 4 KiB O_DIRECT write plus `fdatasync`.
+/// Each records the operation's own time.
 pub fn io(
   stop: Arc<AtomicBool>,
   mut read_rec: Recorder,
@@ -361,7 +371,8 @@ pub fn io(
   mut rng: Rng,
 ) -> Result<()> {
   let mut buf = AlignedBlock::new();
-  let mut sched = Schedule::new(mono_ns(), 100 * MS);
+  let mut sched = Schedule::new(mono_ns(), s.interval_ms * MS);
+  let writes_every = (1000 / s.interval_ms).max(1);
   let mut i: u64 = 0;
 
   while !stop.load(Ordering::Relaxed) {
@@ -373,7 +384,7 @@ pub fn io(
     s.file.read_exact_at(buf.as_mut(), off)?;
     read_rec.record(mono_ns() - t0);
 
-    if i.is_multiple_of(10) {
+    if i.is_multiple_of(writes_every) {
       rng.fill(buf.as_mut());
 
       let off = rng.below(s.blocks) * BLOCK as u64;

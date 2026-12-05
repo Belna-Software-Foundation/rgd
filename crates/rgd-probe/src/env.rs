@@ -268,7 +268,7 @@ fn swap(o: &mut String) -> Result<()> {
   }
 
   if !any {
-    writeln!(o, "- **No swap**")?;
+    writeln!(o, "- No swap")?;
   }
 
   let total = meminfo("SwapTotal").map_or("?".into(), human_bytes);
@@ -525,7 +525,7 @@ fn is_active(user: bool, unit: &str) -> String {
 
 /// `yes`, or a bold `NO` so failures stand out in the report.
 fn yn(b: bool) -> &'static str {
-  if b { "yes" } else { "**NO**" }
+  if b { "yes" } else { "NO" }
 }
 
 /// Bytes in binary units with one decimal, e.g. `14.7 GiB`.

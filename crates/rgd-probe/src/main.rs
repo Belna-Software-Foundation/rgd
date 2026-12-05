@@ -116,6 +116,11 @@ struct RunArgs {
   #[arg(long, default_value_t = 64)]
   io_file_mib: usize,
 
+  /// Time between the io loop's reads, ms (1–1000). Shorter runs need a
+  /// higher rate for a meaningful p99.
+  #[arg(long, default_value_t = 100)]
+  io_interval_ms: u64,
+
   /// Loops to run.
   #[arg(
     long,
@@ -197,6 +202,10 @@ fn run(a: RunArgs) -> Result<()> {
     bail!("--duration-s and --window-s must be positive");
   }
 
+  if !(1..=1000).contains(&a.io_interval_ms) {
+    bail!("--io-interval-ms must be between 1 and 1000");
+  }
+
   let own = cgroup::own_cgroup().context("reading own cgroup")?;
   let psi_cg = psi_cgroup(a.psi_cgroup, &own)?;
   let dir = match a.dir {
@@ -226,7 +235,9 @@ fn run(a: RunArgs) -> Result<()> {
     .then(|| loops::fault_setup(&dir, a.working_set_mib << 20, &mut rng))
     .transpose()?;
   let io = has(Loop::Io)
-    .then(|| loops::io_setup(&dir, a.io_file_mib << 20, &mut rng))
+    .then(|| {
+      loops::io_setup(&dir, a.io_file_mib << 20, a.io_interval_ms, &mut rng)
+    })
     .transpose()?;
   let mut sink = open_sink(a.out.as_deref())?;
 

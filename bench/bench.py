@@ -45,6 +45,38 @@ SCENARIOS = ("idle", "cpu", "io", "memory", "mixed")
 """Every scenario, in run order. Memory-heavy ones go last in each round
 because they leave swap and page cache disturbed for whatever comes next."""
 
+MEMORY_SCENARIOS = ("memory", "mixed")
+"""Scenarios with a memory hog: they get a longer ramp and cooldown."""
+
+PROFILES = {
+  "quick": {
+    "scenarios": ["idle", "cpu", "io", "memory"],
+    "duration_s": 20,
+    "window_s": 5,
+    "ramp_s": 5,
+    "memory_ramp_s": 10,
+    "cooldown_s": 5,
+    "memory_cooldown_s": 15,
+    "io_interval_ms": 25,
+  },
+  "thorough": {
+    "scenarios": list(SCENARIOS),
+    "duration_s": 60,
+    "window_s": 10,
+    "ramp_s": 5,
+    "memory_ramp_s": 10,
+    "cooldown_s": 20,
+    "memory_cooldown_s": 20,
+    "io_interval_ms": 100,
+  },
+}
+"""Run settings per profile; any flag given on the command line wins.
+
+`quick` (about 12 minutes per arm) measures 20 s per run and drops
+`mixed`, which the gate doesn't use. Its probe reads every 25 ms so the
+I/O p99 still rests on ~800 samples. `thorough` (about 40 minutes per arm)
+is the original 60 s protocol with every scenario."""
+
 CGROUP = Path("/sys/fs/cgroup")
 """cgroup v2 mount point."""
 
@@ -101,6 +133,9 @@ class Config:
   arm: str
   """`A` or `B`."""
 
+  profile: str
+  """`quick` or `thorough` (see PROFILES)."""
+
   runs: int
   """Runs per scenario."""
 
@@ -116,8 +151,17 @@ class Config:
   ramp_s: int
   """Time between starting the hogs and starting the probe, s."""
 
+  memory_ramp_s: int
+  """Ramp for MEMORY_SCENARIOS, so the hog gets past RAM first, s."""
+
   cooldown_s: int
   """Pause between runs, s."""
+
+  memory_cooldown_s: int
+  """Pause after MEMORY_SCENARIOS, which leave swap disturbed, s."""
+
+  io_interval_ms: int
+  """The probe io loop's read interval, ms."""
 
   probe: Path
   """The rgd-probe binary."""
@@ -224,6 +268,9 @@ class Run:
   arm: str
   """`A` or `B`."""
 
+  profile: str
+  """Bench profile the run used (`?` for runs that predate profiles)."""
+
   scenario: str
   """Scenario name."""
 
@@ -271,6 +318,13 @@ def fmt_us(v: float) -> str:
     return f"{v:.0f}"
 
   return f"{v:.1f}"
+
+
+def fmt_us_unit(v: float) -> str:
+  """Like fmt_us, but always with a unit: `8.2 µs`, `340 µs`, `33 ms`."""
+  text = fmt_us(v)
+
+  return text if text.endswith("ms") else f"{text} µs"
 
 
 def fmt_pct(v: float) -> str:
@@ -621,6 +675,7 @@ def run_probe(cfg: Config, out: Path, unit: str) -> None:
     "run",
     f"--duration-s={cfg.duration_s}",
     f"--window-s={cfg.window_s}",
+    f"--io-interval-ms={cfg.io_interval_ms}",
     f"--out={out}",
   ]
 
@@ -664,7 +719,10 @@ def run_one(cfg: Config, run_dir: Path, scenario: str, n: int, seq: int):
   """Run scenario `scenario` once and write its result files."""
   tag = f"{scenario}-{n}"
   fio_out = run_dir / f"{tag}.fio.json"
-  ramp = cfg.ramp_s if scenario != "idle" else 0
+  ramp = {
+    "idle": 0,
+    **{m: cfg.memory_ramp_s for m in MEMORY_SCENARIOS},
+  }.get(scenario, cfg.ramp_s)
   hog_s = ramp + cfg.duration_s + 5
   specs = hog_specs(scenario, cfg, hog_s, fio_out)
   hogs = [
@@ -733,14 +791,16 @@ def one_line(out: Path, kills: dict) -> str:
     for r in recs
     if r.get("scope") == "run"
   }
-  p99 = {k: fmt_us(run[k]["p99_us"]) for k in ("wakeup", "fault", "io_read")}
+  p99 = {
+    k: fmt_us_unit(run[k]["p99_us"]) for k in ("wakeup", "fault", "io_read")
+  }
   span_us = run["psi"]["span_s"] * 1e6
   mem = 100 * run["psi"]["memory_some_us"] / span_us
   nkills = len(kills["kernel_oom"]) + len(kills["oomd"])
 
   return (
-    f"p99 wakeup {p99['wakeup']} fault {p99['fault']} io {p99['io_read']} "
-    f"µs; mem stall {mem:.2f}%; kills {nkills}"
+    f"p99 wakeup {p99['wakeup']}, fault {p99['fault']}, "
+    f"io {p99['io_read']}; mem stall {mem:.2f}%; kills {nkills}"
   )
 
 
@@ -798,15 +858,18 @@ def cmd_check(_args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
   """`run`: run every scenario `--runs` times, interleaved."""
+  profile = "thorough" if args.thorough else "quick"
+  given = {k: getattr(args, k) for k in PROFILES[profile]}
+  settings = {
+    k: v if given[k] is None else given[k]
+    for k, v in PROFILES[profile].items()
+  }
   cfg = Config(
     arm=args.arm,
+    profile=profile,
     runs=args.runs,
-    scenarios=args.scenarios,
-    duration_s=args.duration_s,
-    window_s=args.window_s,
-    ramp_s=args.ramp_s,
-    cooldown_s=args.cooldown_s,
     probe=args.probe,
+    **settings,
     mem_factor=args.mem_factor,
     vm_workers=args.vm_workers,
     fio_dir=args.fio_dir,
@@ -824,12 +887,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     return 1
 
-  if "memory" in cfg.scenarios or "mixed" in cfg.scenarios:
-    if virt == "none":
-      log(
-        "NOTE: memory scenarios on bare metal. The first memory-hog run "
-        "belongs in a throwaway VM."
-      )
+  if virt == "none" and set(cfg.scenarios) & set(MEMORY_SCENARIOS):
+    log(
+      "NOTE: memory hog on bare metal. If you haven't yet, do the staged "
+      "first run in bench/README.md (Memory safety) before a full arm."
+    )
 
   stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
   run_dir = cfg.results / f"{stamp}-arm{cfg.arm}"
@@ -859,7 +921,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         seq += 1
 
         if seq < total and not cfg.dry_run:
-          time.sleep(cfg.cooldown_s)
+          pause = (
+            cfg.memory_cooldown_s
+            if scenario in MEMORY_SCENARIOS
+            else cfg.cooldown_s
+          )
+
+          time.sleep(pause)
 
   if not cfg.dry_run:
     log(f"results in {run_dir}")
@@ -888,7 +956,9 @@ def write_run_meta(cfg: Config, run_dir: Path, virt: str) -> None:
 
 def load_runs(run_dir: Path) -> list[Run]:
   """Every finished run in `run_dir`."""
-  arm = json.loads((run_dir / "meta.json").read_text())["arm"]
+  meta = json.loads((run_dir / "meta.json").read_text())
+  arm = meta["arm"]
+  profile = meta["config"].get("profile", "?")
   out = []
 
   for path in sorted(run_dir.glob("*.jsonl")):
@@ -906,6 +976,7 @@ def load_runs(run_dir: Path) -> list[Run]:
     out.append(
       Run(
         arm=arm,
+        profile=profile,
         scenario=scenario,
         n=int(n),
         hist=hist,
@@ -972,7 +1043,7 @@ def gate(runs: list[Run]) -> list[str]:
       and r.hist[loop]["p99_us"] < GATE_P99_FACTOR * idle_p99
     )
     need = math.ceil(GATE_PASS_SHARE * len(sr))
-    verdict = "**retired**" if passes >= need else "keep"
+    verdict = "retired" if passes >= need else "keep"
 
     lines.append(
       f"| {resource} | {scenario} | {passes}/{len(sr)} (need {need}) | "
@@ -1024,8 +1095,19 @@ def summarize(dirs: list[Path]) -> str:
     "",
   ]
 
+  profiles = sorted({r.profile for r in runs})
+
+  if len(profiles) > 1:
+    out += [
+      f"Warning: these runs mix profiles ({', '.join(profiles)}); "
+      "their numbers aren't directly comparable.",
+      "",
+    ]
+
   for arm, ar in by_arm.items():
-    out += [f"#### Arm {arm}: latency", ""]
+    names = "/".join(sorted({r.profile for r in ar}))
+
+    out += [f"#### Arm {arm} ({names} profile): latency", ""]
     out += table(ar, LATENCY_COLUMNS) + [""]
     out += [f"#### Arm {arm}: session stall, faults, kills", ""]
     out += table(ar, STALL_COLUMNS) + [""]
@@ -1063,15 +1145,27 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
   run.add_argument("--arm", choices=("A", "B"), required=True)
   run.add_argument("--runs", type=int, default=5)
   run.add_argument(
+    "--thorough",
+    action="store_true",
+    help="60 s runs with every scenario (default: the quick profile)",
+  )
+  run.add_argument(
     "--scenarios",
     type=lambda s: [x for x in s.split(",") if x],
-    default=list(SCENARIOS),
     help="comma-separated subset of " + ",".join(SCENARIOS),
   )
-  run.add_argument("--duration-s", type=int, default=60)
-  run.add_argument("--window-s", type=int, default=10)
-  run.add_argument("--ramp-s", type=int, default=5)
-  run.add_argument("--cooldown-s", type=int, default=20)
+
+  for flag in (
+    "duration-s",
+    "window-s",
+    "ramp-s",
+    "memory-ramp-s",
+    "cooldown-s",
+    "memory-cooldown-s",
+    "io-interval-ms",
+  ):
+    run.add_argument(f"--{flag}", type=int)
+
   run.add_argument(
     "--probe",
     type=Path,
@@ -1093,7 +1187,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
   args = p.parse_args(argv)
 
   if args.cmd == "run":
-    bad = [s for s in args.scenarios if s not in SCENARIOS]
+    bad = [s for s in args.scenarios or [] if s not in SCENARIOS]
 
     if bad:
       p.error(f"unknown scenarios: {bad}")

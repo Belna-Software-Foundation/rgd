@@ -45,7 +45,17 @@ install_parts() {
 
   install -m 0644 "$src/rgd-iocost.service" "$dst/rgd-iocost.service"
   systemctl daemon-reload
-  systemctl enable --now rgd-iocost.service
+  systemctl enable rgd-iocost.service
+
+  # Start separately and check the result: `enable --now` has been seen to
+  # enable the unit without ever starting it.
+  systemctl start rgd-iocost.service
+
+  if ! grep -q ' enable=1' /sys/fs/cgroup/io.cost.qos; then
+    echo "error: rgd-iocost.service ran but io.cost is not enabled" >&2
+    exit 1
+  fi
+
   echo "Installed. Log out and back in so user@.service picks up Delegate=io."
 }
 
