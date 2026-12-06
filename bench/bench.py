@@ -1258,8 +1258,8 @@ def summarize(dirs: list[Path]) -> str:
 
 
 def rgd_events(run_dir: Path) -> list[dict]:
-  """rgd's hot/calm events from `rgd.jsonl`, oldest first; empty when rgd
-  didn't run."""
+  """rgd's session hot/calm and culprit events from `rgd.jsonl`, oldest
+  first; empty when rgd didn't run. Focused-app hot/calm is left out."""
   path = run_dir / "rgd.jsonl"
 
   if not path.is_file():
@@ -1273,7 +1273,10 @@ def rgd_events(run_dir: Path) -> list[dict]:
     except json.JSONDecodeError:
       continue
 
-    if e.get("event") == "state":
+    if e.get("event") == "state" and e.get("victim", "session") != "session":
+      continue
+
+    if e.get("event") in ("state", "culprit"):
       events.append(e)
 
   return sorted(events, key=lambda e: e["mono_ns"])
@@ -1318,8 +1321,22 @@ def detect_run(
     """`m` as seconds after the run start, or a dash."""
     return "–" if m is None else f"{(m - start) / 1e9:.1f}"
 
+  hog_prefix = f"app-rgdbench-{meta['scenario']}-"
+
   for res, threshold in RGD_HOT.items():
-    mine = [e for e in events if e["resource"] == res]
+    mine = [
+      e for e in events if e["resource"] == res and e["event"] == "state"
+    ]
+    culprit = next(
+      (
+        e
+        for e in events
+        if e["event"] == "culprit"
+        and e["resource"] == res
+        and start <= e["mono_ns"] <= end
+      ),
+      None,
+    )
     before = [e for e in mine if e["mono_ns"] < start]
     hot_at_start = bool(before) and before[-1]["state"] == "hot"
     hots = [
@@ -1349,6 +1366,13 @@ def detect_run(
     else:
       verdict = "no crossing seen"
 
+    if culprit is None:
+      blamed = "–"
+    else:
+      name = culprit["cgroup"].rsplit("/", 1)[-1]
+      mark = "hog" if hog_prefix in culprit["cgroup"] else "NOT the hog"
+      blamed = f"#{culprit['rank']} {name} ({mark})"
+
     rows.append(
       [
         res,
@@ -1356,6 +1380,7 @@ def detect_run(
         rel(crossing),
         rel(first_hot),
         lag,
+        blamed,
         verdict,
       ]
     )
@@ -1369,10 +1394,13 @@ def detect(dirs: list[Path]) -> str:
     "Times are s after the hogs started. Crossed: end of the probe's "
     "first 1 s window at or over rgd's threshold "
     f"({', '.join(f'{r} {t:.0%}' for r, t in RGD_HOT.items())}). "
-    f"ok: rgd hot within {DETECT_LIMIT_S:.0f} s of that.",
+    f"ok: rgd hot within {DETECT_LIMIT_S:.0f} s of that. First culprit: "
+    "the first one rgd named for that resource during the run, and "
+    "whether it's the scenario's hog.",
     "",
-    "| run | resource | hot at start | crossed | rgd hot | lag | verdict |",
-    "|---|---|---|---|---|---|---|",
+    "| run | resource | hot at start | crossed | rgd hot | lag | "
+    "first culprit | verdict |",
+    "|---|---|---|---|---|---|---|---|",
   ]
   verdicts: dict[str, int] = {}
 
@@ -1380,7 +1408,7 @@ def detect(dirs: list[Path]) -> str:
     events = rgd_events(d)
 
     if not events and not (d / "rgd.jsonl").is_file():
-      out.append(f"| {d.name} | – | – | – | – | – | no rgd.jsonl |")
+      out.append(f"| {d.name} | " + "– | " * 6 + "no rgd.jsonl |")
 
       continue
 

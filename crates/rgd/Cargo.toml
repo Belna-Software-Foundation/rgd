@@ -14,9 +14,64 @@ anyhow.workspace = true
 clap.workspace = true
 # `resource` adds getrlimit, for the RLIMIT_MEMLOCK check before mlockall.
 nix = { workspace = true, features = ["resource"] }
+futures-util.workspace = true
+sd-notify.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+zbus.workspace = true
 
 [lints]
 workspace = true
+
+# `cargo deb -p rgd` (build rgctl first: `cargo build --release -p rgctl`).
+# Asset paths are relative to this crate; target/release is the
+# workspace's.
+[package.metadata.deb]
+name = "rgd"
+# Debian wants "Name <address>" here: add an address before publishing.
+maintainer = "Brandon Belna"
+copyright = "2026, Brandon Belna"
+license-file = ["../../COPYING", "0"]
+section = "admin"
+priority = "optional"
+depends = "$auto, systemd (>= 252)"
+extended-description = """\
+A per-user daemon that keeps the desktop responsive under load: it \
+watches whether the session is stalling on CPU, memory or I/O, finds the \
+app using that resource, and throttles it in graduated, reversible steps. \
+Runs dry-run until enabled with RGD_ARGS=--enforce in \
+~/.config/rgd/rgd.env."""
+maintainer-scripts = "../../contrib/debian/"
+assets = [
+  ["target/release/rgd", "usr/bin/", "755"],
+  ["target/release/rgctl", "usr/bin/", "755"],
+  ["../../contrib/systemd/user/rgd.service", "usr/lib/systemd/user/", "644"],
+  [
+    "../../contrib/systemd/system/user.slice.d/50-rgd.conf",
+    "usr/lib/systemd/system/user.slice.d/",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/system/user-.slice.d/50-rgd.conf",
+    "usr/lib/systemd/system/user-.slice.d/",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/system/user@.service.d/50-rgd.conf",
+    "usr/lib/systemd/system/user@.service.d/",
+    "644",
+  ],
+  [
+    "../../contrib/systemd/system/rgd-iocost.service",
+    "usr/lib/systemd/system/",
+    "644",
+  ],
+  ["../../contrib/shell/rgd.bash", "usr/share/rgd/shell/", "644"],
+  ["../../contrib/shell/rgd.zsh", "usr/share/rgd/shell/", "644"],
+  ["../../contrib/shell/rgd.fish", "usr/share/rgd/shell/", "644"],
+  ["../../contrib/config.example.toml", "usr/share/doc/rgd/", "644"],
+  ["../../contrib/man/rgd.1", "usr/share/man/man1/", "644"],
+  ["../../contrib/man/rgctl.1", "usr/share/man/man1/", "644"],
+]

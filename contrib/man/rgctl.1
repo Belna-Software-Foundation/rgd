@@ -1,0 +1,75 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH RGCTL 1 "2026-12-06" "rgd 0.1.0" "User Commands"
+.SH NAME
+rgctl \- control and inspect rgd
+.SH SYNOPSIS
+.B rgctl status
+.br
+.B rgctl explain
+.I UNIT
+.br
+.B rgctl panic
+.RB [ \-\-keep\-daemon ]
+.RB [ \-\-no\-bus ]
+.br
+.B rgctl run
+.RB [ \-\-intentional | \-\-omit ]
+.B \-\-
+.I COMMAND
+.RI [ ARGS ...]
+.br
+.B rgctl scope\-shell
+.RB [ \-\-quiet ]
+.RB [ \-\-pid
+.IR PID ]
+.SH COMMANDS
+.TP
+.B status
+Every cgroup and unit rgd has changed (from its breadcrumbs and ledger),
+and what the running daemon tracks.
+.TP
+.BI explain " UNIT"
+Everything rgd knows about a unit or cgroup: placement, reach, preference,
+targets, current limits and recorded originals.
+.TP
+.B panic
+Restore everything rgd changed, without the daemon: through systemd first,
+then by direct cgroupfs writes if the bus does not answer. Stops
+.I rgd.service
+first unless
+.B \-\-keep\-daemon
+is given;
+.B \-\-no\-bus
+skips systemd entirely.
+.TP
+.B run
+Run a command in its own scope.
+.B \-\-intentional
+caps every ladder at its first level for it (memory: stop growth; CPU and
+I/O: weight only);
+.B \-\-omit
+means rgd never touches it.
+.TP
+.B scope\-shell
+Move the calling shell into its own scope if its cgroup holds other
+processes. Sourced from shell rc files (see
+.IR /usr/share/rgd/shell/ ),
+so builds started from IDE terminals and tmux panes become their own
+leaves.
+.SH PREFERENCES
+A preference survives as long as the cgroup:
+.PP
+.RS
+setfattr \-n user.rgd.preference \-v intentional|omit
+.I CGROUP
+.RE
+.PP
+Configuration rules
+.RB ( [[rules]] )
+survive relaunches. oomd's
+.I user.oomd_avoid
+and
+.I user.oomd_omit
+are honoured as intentional and omit.
+.SH SEE ALSO
+.BR rgd (1)

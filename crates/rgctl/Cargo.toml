@@ -9,8 +9,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rgd-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+nix = { workspace = true, features = ["process"] }
+serde_json.workspace = true
+tokio.workspace = true
+zbus.workspace = true
 
 [lints]
 workspace = true

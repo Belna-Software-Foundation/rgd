@@ -16,6 +16,8 @@ repository = "https://github.com/Belna-Software-Foundation/rgd"
 rgd-core = { path = "crates/rgd-core" }
 
 anyhow = "1.0.105"
+# StreamExt, for reading zbus message streams (signals, the focus call).
+futures-util = { version = "0.3.34", default-features = false }
 clap = { version = "4.6.10", features = ["derive"] }
 nix = { version = "0.32.0", features = ["socket", "fs", "time", "mman"] }
 sd-notify = "0.5.0"
@@ -29,18 +31,17 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 xattr = "1.7.0"
-zbus = { version = "6.6.0", default-features = false, features = ["tokio"] }
+# `service` adds the object server, for the focus callback and the public
+# API; method calls to systemd and logind are made without the proxy macros.
+zbus = { version = "6.6.0", default-features = false, features = [
+  "tokio", "service",
+] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 # Document everything: public items here, private ones via clippy below.
 missing_docs = "warn"
 missing_debug_implementations = "warn"
-
-[workspace.lints.cargo]
-# Crates are pinned up front; tokio, zbus, tracing*, toml, xattr and
-# sd-notify get their first users with the observer. Remove this then.
-unused_workspace_dependencies = "allow"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"

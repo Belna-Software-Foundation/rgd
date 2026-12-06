@@ -1,0 +1,395 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Ranking culprits by consumption.
+//!
+//! PSI says *that* the session stalls; consumption says *who* is using the
+//! contested resource. Each usage tick feeds every leaf's counters in, and
+//! a ranking compares them over the culprit window (2 s):
+//!
+//! - CPU: the `usage_usec` delta, as a share of the system-wide delta;
+//! - I/O: the bytes delta, as a share of the system-wide delta;
+//! - memory: growth of `memory.current`, scaled to the window.
+//!
+//! The memory fallback ranks by resident `anon + shmem` instead, as a share
+//! of the system-wide total.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+
+use crate::cgroup::Usage;
+use crate::psi::Resource;
+
+/// Samples kept per cgroup: enough to reach back one window at one sample
+/// per second, with room for jitter.
+const HISTORY: usize = 4;
+
+/// Recent usage samples of one cgroup.
+#[derive(Debug, Clone, Default)]
+struct History {
+  /// (CLOCK_MONOTONIC ns, counters), oldest first.
+  ring: VecDeque<(u64, Usage)>,
+}
+
+impl History {
+  /// Record a sample.
+  fn push(&mut self, at: u64, u: Usage) {
+    if self.ring.len() == HISTORY {
+      self.ring.pop_front();
+    }
+
+    self.ring.push_back((at, u));
+  }
+
+  /// The newest sample, and the newest one at least `window_ns` older
+  /// (with 10% tolerance), with the span between them.
+  fn span(&self, window_ns: u64) -> Option<(Usage, Usage, u64)> {
+    let min_age = window_ns - window_ns / 10;
+    let &(now, cur) = self.ring.back()?;
+
+    self.ring.iter().rev().skip(1).find_map(|&(at, old)| {
+      let span = now.saturating_sub(at);
+
+      (span >= min_age).then_some((old, cur, span))
+    })
+  }
+
+  /// The newest sample.
+  fn latest(&self) -> Option<Usage> {
+    self.ring.back().map(|&(_, u)| u)
+  }
+}
+
+/// One cgroup's consumption of a resource over the window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Consumer {
+  /// The leaf cgroup.
+  pub path: PathBuf,
+
+  /// How much: CPU µs, I/O bytes, or memory bytes (growth scaled to the
+  /// window, or resident for the fallback).
+  pub amount: f64,
+
+  /// Share of the system-wide amount, 0–1, where there is one (not for
+  /// memory growth).
+  pub share: Option<f64>,
+}
+
+/// Which consumers qualify as culprits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Criteria {
+  /// Only the top this many by consumption can qualify.
+  pub top_k: usize,
+
+  /// CPU and I/O: the least share of the system-wide delta.
+  pub min_share: f64,
+
+  /// Memory: the least growth over the window, bytes.
+  pub min_growth: f64,
+}
+
+/// A consumer that qualified, with its rank (1-based).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Qualified {
+  /// Rank by consumption, from 1.
+  pub rank: usize,
+
+  /// The consumer.
+  pub consumer: Consumer,
+}
+
+/// Per-leaf usage histories and the system-wide one.
+#[derive(Debug, Clone)]
+pub struct Attributor {
+  /// The culprit window, ns.
+  window_ns: u64,
+
+  /// The whole system (the root cgroup).
+  system: History,
+
+  /// Every leaf seen on the last tick.
+  leaves: HashMap<PathBuf, History>,
+}
+
+impl Attributor {
+  /// An empty attributor comparing over `window_ns`.
+  pub fn new(window_ns: u64) -> Self {
+    Attributor {
+      window_ns,
+      system: History::default(),
+      leaves: HashMap::new(),
+    }
+  }
+
+  /// Forget everything, for example when the usage tick stops.
+  pub fn clear(&mut self) {
+    self.system = History::default();
+    self.leaves.clear();
+  }
+
+  /// Feed one tick's samples, taken at `now`. Leaves missing from this
+  /// tick are forgotten.
+  pub fn update(
+    &mut self,
+    now: u64,
+    system: Usage,
+    leaves: impl IntoIterator<Item = (PathBuf, Usage)>,
+  ) {
+    let mut next = HashMap::with_capacity(self.leaves.len());
+
+    self.system.push(now, system);
+
+    for (path, u) in leaves {
+      let mut h = self.leaves.remove(&path).unwrap_or_default();
+
+      h.push(now, u);
+      next.insert(path, h);
+    }
+
+    self.leaves = next;
+  }
+
+  /// Every leaf with a full window of history, ranked by consumption of
+  /// `r`, largest first. Empty until the system history covers a window.
+  pub fn rank(&self, r: Resource) -> Vec<Consumer> {
+    let Some((sys_old, sys_cur, _)) = self.system.span(self.window_ns) else {
+      return Vec::new();
+    };
+    let field = |u: &Usage| match r {
+      Resource::Cpu => u.cpu_usec,
+      Resource::Io => u.io_bytes,
+      Resource::Memory => u.memory,
+    };
+    let sys_delta = match (field(&sys_old), field(&sys_cur)) {
+      (Some(a), Some(b)) => Some(b.saturating_sub(a) as f64),
+      _ => None,
+    };
+    let mut out: Vec<Consumer> = self
+      .leaves
+      .iter()
+      .filter_map(|(path, h)| {
+        let (old, cur, span) = h.span(self.window_ns)?;
+        let (a, b) = (field(&old)?, field(&cur)?);
+        let (amount, share) = if r == Resource::Memory {
+          let growth = b as f64 - a as f64;
+
+          (growth * self.window_ns as f64 / span as f64, None)
+        } else {
+          let d = b.saturating_sub(a) as f64;
+
+          (d, sys_delta.filter(|s| *s > 0.0).map(|s| (d / s).min(1.0)))
+        };
+
+        Some(Consumer {
+          path: path.clone(),
+          amount,
+          share,
+        })
+      })
+      .collect();
+
+    out.sort_by(|a, b| b.amount.total_cmp(&a.amount));
+
+    out
+  }
+
+  /// The leaf with the most resident `anon + shmem`, with its share of the
+  /// system-wide total: the memory fallback when nobody is growing.
+  pub fn largest_resident(&self) -> Option<Consumer> {
+    let total = self.system.latest()?.anon_shmem? as f64;
+    let (path, amount) = self
+      .leaves
+      .iter()
+      .filter_map(|(p, h)| Some((p, h.latest()?.anon_shmem? as f64)))
+      .max_by(|a, b| a.1.total_cmp(&b.1))?;
+
+    Some(Consumer {
+      path: path.clone(),
+      amount,
+      share: (total > 0.0).then(|| (amount / total).min(1.0)),
+    })
+  }
+
+  /// The latest usage of `path`, if it's a known leaf.
+  pub fn latest(&self, path: &Path) -> Option<Usage> {
+    self.leaves.get(path)?.latest()
+  }
+}
+
+/// The consumers among the top `c.top_k` of `ranked` that qualify for `r`.
+pub fn qualify(
+  r: Resource,
+  ranked: &[Consumer],
+  c: &Criteria,
+) -> Vec<Qualified> {
+  ranked
+    .iter()
+    .take(c.top_k)
+    .enumerate()
+    .filter(|(_, x)| match r {
+      Resource::Memory => x.amount >= c.min_growth,
+      _ => x.share.is_some_and(|s| s >= c.min_share),
+    })
+    .map(|(i, x)| Qualified {
+      rank: i + 1,
+      consumer: x.clone(),
+    })
+    .collect()
+}
+
+/// Attribution tests.
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// One second, ns.
+  const S: u64 = 1_000_000_000;
+
+  /// One MiB.
+  const MIB: u64 = 1 << 20;
+
+  /// Usage with only CPU set.
+  fn cpu(usec: u64) -> Usage {
+    Usage {
+      cpu_usec: Some(usec),
+      ..Usage::default()
+    }
+  }
+
+  /// Usage with only memory set.
+  fn mem(current: u64, anon_shmem: u64) -> Usage {
+    Usage {
+      memory: Some(current),
+      anon_shmem: Some(anon_shmem),
+      ..Usage::default()
+    }
+  }
+
+  /// Feed three ticks, one second apart, of CPU totals for the system and
+  /// two leaves.
+  fn cpu_attributor(sys: [u64; 3], a: [u64; 3], b: [u64; 3]) -> Attributor {
+    let mut at = Attributor::new(2 * S);
+
+    for i in 0..3 {
+      at.update(
+        i as u64 * S,
+        cpu(sys[i]),
+        [
+          (PathBuf::from("/a"), cpu(a[i])),
+          (PathBuf::from("/b"), cpu(b[i])),
+        ],
+      );
+    }
+
+    at
+  }
+
+  /// Nothing ranks until a full window is covered.
+  #[test]
+  fn needs_a_window() {
+    let mut at = Attributor::new(2 * S);
+
+    at.update(0, cpu(0), [(PathBuf::from("/a"), cpu(0))]);
+    at.update(S, cpu(10), [(PathBuf::from("/a"), cpu(5))]);
+
+    assert!(at.rank(Resource::Cpu).is_empty());
+  }
+
+  /// CPU ranks by delta, with shares of the system delta.
+  #[test]
+  fn ranks_cpu_by_share() {
+    let at = cpu_attributor(
+      [0, 1_000_000, 2_000_000],
+      [0, 600_000, 1_200_000],
+      [0, 100_000, 200_000],
+    );
+    let r = at.rank(Resource::Cpu);
+
+    assert_eq!(r[0].path, PathBuf::from("/a"));
+    assert_eq!(r[0].share, Some(0.6));
+    assert_eq!(r[1].share, Some(0.1));
+  }
+
+  /// Only the top k can qualify, and only at the minimum share.
+  #[test]
+  fn qualifies_top_k_over_min_share() {
+    let at = cpu_attributor(
+      [0, 1_000_000, 2_000_000],
+      [0, 600_000, 1_200_000],
+      [0, 100_000, 200_000],
+    );
+    let ranked = at.rank(Resource::Cpu);
+    let c = Criteria {
+      top_k: 2,
+      min_share: 0.25,
+      min_growth: 0.0,
+    };
+    let q = qualify(Resource::Cpu, &ranked, &c);
+
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].rank, 1);
+    assert_eq!(q[0].consumer.path, PathBuf::from("/a"));
+
+    let one = Criteria { top_k: 0, ..c };
+
+    assert!(qualify(Resource::Cpu, &ranked, &one).is_empty());
+  }
+
+  /// Memory ranks by growth, and shrinking counts as negative.
+  #[test]
+  fn memory_growth() {
+    let mut at = Attributor::new(2 * S);
+
+    for i in 0..3u64 {
+      at.update(
+        i * S,
+        mem(0, 1000 * MIB),
+        [
+          (PathBuf::from("/grow"), mem(i * 100 * MIB, 0)),
+          (PathBuf::from("/shrink"), mem(500 * MIB - i * 10 * MIB, 0)),
+        ],
+      );
+    }
+
+    let r = at.rank(Resource::Memory);
+    let c = Criteria {
+      top_k: 2,
+      min_share: 0.25,
+      min_growth: (64 * MIB) as f64,
+    };
+
+    assert_eq!(r[0].path, PathBuf::from("/grow"));
+    assert_eq!(r[0].amount, (200 * MIB) as f64);
+    assert_eq!(r[1].amount, -((20 * MIB) as f64));
+    assert_eq!(qualify(Resource::Memory, &r, &c).len(), 1);
+  }
+
+  /// The fallback picks the largest resident leaf, with its share.
+  #[test]
+  fn largest_resident() {
+    let mut at = Attributor::new(2 * S);
+
+    at.update(
+      0,
+      mem(0, 1000 * MIB),
+      [
+        (PathBuf::from("/big"), mem(0, 400 * MIB)),
+        (PathBuf::from("/small"), mem(0, 10 * MIB)),
+      ],
+    );
+
+    let c = at.largest_resident().unwrap();
+
+    assert_eq!(c.path, PathBuf::from("/big"));
+    assert_eq!(c.share, Some(0.4));
+  }
+
+  /// Leaves that vanish are forgotten; new ones need their own window.
+  #[test]
+  fn forgets_vanished() {
+    let mut at = cpu_attributor([0, 10, 20], [0, 5, 10], [0, 1, 2]);
+
+    at.update(3 * S, cpu(30), [(PathBuf::from("/a"), cpu(15))]);
+
+    assert_eq!(at.latest(Path::new("/b")), None);
+    assert_eq!(at.rank(Resource::Cpu).len(), 1);
+  }
+}

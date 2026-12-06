@@ -63,6 +63,35 @@ pub fn user_manager_root(path: &Path) -> Option<PathBuf> {
   None
 }
 
+/// Every leaf cgroup (one with no child cgroups) under `root`, including
+/// `root` itself if it has none. Processes only live in leaves, so these
+/// are where consumption is attributed.
+///
+/// Directories that vanish or can't be read mid-walk are skipped.
+pub fn leaves(root: &Path) -> Vec<PathBuf> {
+  let mut out = Vec::new();
+  let mut stack = vec![root.to_owned()];
+
+  while let Some(dir) = stack.pop() {
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+      continue;
+    };
+    let before = stack.len();
+
+    for e in entries.flatten() {
+      if e.file_type().is_ok_and(|t| t.is_dir()) {
+        stack.push(e.path());
+      }
+    }
+
+    if stack.len() == before {
+      out.push(dir);
+    }
+  }
+
+  out
+}
+
 /// Tests for cgroup path discovery.
 #[cfg(test)]
 mod tests {
@@ -103,6 +132,26 @@ mod tests {
       user_manager_root(p).unwrap(),
       Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service")
     );
+  }
+
+  /// The walk finds leaves only, here every cgroup with no children.
+  #[test]
+  fn walks_leaves() {
+    let root = Path::new(CGROUP_ROOT);
+
+    if !root.join("cgroup.procs").exists() {
+      return;
+    }
+
+    let found = leaves(root);
+
+    assert!(!found.is_empty());
+    assert!(!found.contains(&root.to_path_buf()));
+    assert!(found.iter().all(|l| {
+      std::fs::read_dir(l)
+        .map(|d| !d.flatten().any(|e| e.path().is_dir()))
+        .unwrap_or(true)
+    }));
   }
 
   /// Logind session scopes and system services are outside any user manager.

@@ -166,6 +166,9 @@ bench/bench.py run --arm B --with-rgd --ramp-s 0 --memory-ramp-s 0 \
 bench/bench.py detect bench/detect/*
 ```
 
+The report also shows the first culprit rgd named for each hot resource
+during the run, and whether it's the scenario's hog.
+
 `--ramp-s 0` starts the probe right after the hogs, so it sees the
 crossing. With a ramp, rgd usually turns hot before the probe starts
 (verdict `hot before probe`). The `cpu` scenario normally shows no rows:

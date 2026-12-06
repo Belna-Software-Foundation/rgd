@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# rgd, the Responsiveness Guardian Daemon, as a systemd user service.
+#
+# It runs in session.slice, so it shares the session's memory floor and is
+# never a candidate itself. Dry-run by default: to let it act, put
+#   RGD_ARGS=--enforce
+# in ~/.config/rgd/rgd.env and restart it. `rgctl panic` undoes everything.
+[Unit]
+Description=rgd, the Responsiveness Guardian Daemon
+Documentation=man:rgd(1) man:rgctl(1)
+After=graphical-session.target plasma-kwin_wayland.service
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+Slice=session.slice
+Environment=RGD_ARGS=
+EnvironmentFile=-%E/rgd/rgd.env
+ExecStart=/usr/bin/rgd $RGD_ARGS
+Restart=on-failure
+RestartSec=5
+# Shutdown restores every change; give it time if the bus is slow.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=graphical-session.target

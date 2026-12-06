@@ -1,0 +1,81 @@
+.\" SPDX-License-Identifier: GPL-3.0-or-later
+.TH RGD 1 "2026-12-06" "rgd 0.1.0" "User Commands"
+.SH NAME
+rgd \- the Responsiveness Guardian Daemon
+.SH SYNOPSIS
+.B rgd
+.RB [ \-\-enforce ]
+.RB [ \-\-json ]
+.RB [ \-\-top ]
+.RB [ \-\-config
+.IR FILE ]
+.RB [ \-\-check\-config ]
+.SH DESCRIPTION
+.B rgd
+keeps the desktop responsive under load. It watches the pressure stall
+information (PSI) of the session (everything in the user manager's
+.IR session.slice ,
+and the compositor's unit). When the session stalls on CPU, memory or I/O,
+it finds the application using that resource and throttles it in
+graduated, reversible steps through the user's systemd manager: weights
+first, then absolute limits
+.RI ( MemoryHigh ", " IO*BandwidthMax ),
+optionally freezing.
+.PP
+It runs unprivileged as a systemd user service in
+.IR session.slice .
+Every change is runtime-only (logout or reboot undoes it), recorded before
+it is made (cgroup extended attributes
+.I user.rgd.*
+and a ledger in
+.IR $XDG_RUNTIME_DIR/rgd/ledger ),
+and restored on exit.
+.B rgctl panic
+restores everything without the daemon.
+.PP
+Without
+.B \-\-enforce
+nothing is changed: every action is logged as
+.BR "[DRY-RUN] would: ..." .
+.SH OPTIONS
+.TP
+.B \-\-enforce
+Apply actions instead of only logging them.
+.TP
+.B \-\-json
+Log JSON lines instead of text.
+.TP
+.B \-\-top
+Keep the usage walk running and log the top consumers of each resource
+every few seconds.
+.TP
+.BI \-\-config " FILE"
+Use
+.I FILE
+instead of the system and user configuration files.
+.TP
+.B \-\-check\-config
+Validate the configuration and exit.
+.SH FILES
+.TP
+.I /etc/rgd/config.toml
+System configuration.
+.TP
+.I ~/.config/rgd/config.toml
+User configuration, layered over the system one. rgd refuses to start on
+an unknown key or an out-of-range value.
+.TP
+.I ~/.config/rgd/rgd.env
+Environment for the user service; set
+.B RGD_ARGS=\-\-enforce
+here to let rgd act.
+.TP
+.I /usr/share/doc/rgd/config.example.toml
+Every key with its default.
+.SH SIGNALS
+SIGTERM and SIGINT restore every change and thaw anything frozen, then
+exit.
+.SH SEE ALSO
+.BR rgctl (1),
+.BR systemd.resource-control (5),
+.BR systemd-oomd.service (8)

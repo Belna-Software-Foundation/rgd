@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# rgd configuration. Copy to ~/.config/rgd/config.toml (or
+# /etc/rgd/config.toml for every user) and change what you need: missing
+# keys keep their defaults, and the user file is layered over the system
+# one. Every value below is the default. Percentages are in percent.
+#
+# rgd refuses to start on an unknown key or an out-of-range value. Changing
+# a threshold should be backed by bench numbers (see bench/README.md).
+
+# Allow the freeze rungs (CPU L5, memory L4).
+enable_freeze = false
+
+# Allow the kill rung (CPU L6). The target must also carry
+# user.rgd.allow_kill=1 (setfattr -n user.rgd.allow_kill -v 1 <cgroup>).
+enable_kill = false
+
+[sample]
+interval_ms = 500         # fast loop: how often session pressure is read
+idle_interval_ms = 2000   # the same while the user is idle
+usage_tick_ms = 1000      # usage walk, while anything is hot or tracked
+window_ms = 1000          # the hot test looks back this far
+
+[hot.session]             # session.slice `some` stall; compositor: half
+cpu = 20.0
+memory = 5.0
+io = 10.0
+
+[hot.focused]             # the focused app's own `some` stall
+cpu = 30.0
+io = 20.0
+
+[culprit]
+top_k = 2                    # only the top 2 consumers can qualify
+min_share = 25.0             # CPU and I/O: share of the system-wide delta
+window_s = 2
+memory_min_growth_mib = 64   # memory: growth per window, at least this …
+memory_min_growth_ram = 0.5  # … or this % of RAM, whichever is larger
+memory_fallback_after_s = 3  # then the largest resident consumer
+
+[ladder]
+basis_window_s = 3
+
+[ladder.cpu]
+entry_s = [1, 3, 2, 10, 120, 300]   # L1 … L6
+# The absolute CPU rungs (L3+) were retired by the bench gate on the main
+# target: they stay dry-run even under --enforce unless this is true.
+enforce_quota = false
+
+[ladder.memory]
+entry_s = [1, 5, 15, 60]            # L1 … L4
+
+[ladder.io]
+entry_s = [1, 2, 10]                # L1 … L3
+
+[memory]
+slack_mib = 64              # clamp slack: at least this …
+slack_share = 5.0           # … or this % of the unit
+oomd_handoff = false        # true: no oomd guard, let oomd take the unit
+# Count the session's I/O stall as memory pressure while it swaps pages
+# back in (at least this many major faults per second). Provisional.
+swap_routing = true
+swap_routing_majfault_per_s = 50
+
+[quiet]
+q_s = 5
+q_max_s = 300
+reescalate_window_s = 120
+forget_after_s = 600
+untrack_after_s = 120
+
+[idle]
+threshold_multiplier = 2.0
+
+[focus]
+grace_s = 5
+
+[resume]
+blackout_s = 10
+
+[bus]
+timeout_ms = 750
+
+[baseline]
+session_cpu_weight = 1000
+session_io_weight = 1000
+session_memory_low = 15.0    # % of RAM
+background_cpu_weight = 20
+background_io_weight = 20
+
+[enforce]
+slices = ["app.slice", "background.slice"]
+
+[cpu]
+trust_sched_ext = false
+
+[protect]
+extra_units = []             # unit name globs to treat as session
+
+# Standing preferences. `intentional` caps every ladder at L1; `omit`
+# means never touch. Match on a unit name glob or an exact app ID.
+#
+# [[rules]]
+# unit = "app-steam*"
+# preference = "intentional"
+#
+# [[rules]]
+# app_id = "org.kde.kdenlive"
+# preference = "intentional"

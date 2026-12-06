@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! rgd, the Responsiveness Guardian Daemon.
 //!
-//! So far a read-only observer: it watches the session's pressure and logs
-//! when each resource turns hot or calm. Dry-run is the default;
-//! `--enforce` is the explicit opt-in, and nothing is enforced yet in any
-//! mode.
+//! Watches whether the session (compositor, shell, audio, input) is
+//! stalling, works out which app is using the contested resource, and
+//! throttles it in graduated, reversible steps. Dry-run is the default:
+//! `--enforce` is the explicit opt-in.
 
-mod observer;
+mod api;
+mod blame;
+mod daemon;
+mod events;
+mod startup;
 
 use std::io::IsTerminal;
 
@@ -28,9 +32,22 @@ struct Args {
   #[arg(long)]
   enforce: bool,
 
+  /// Configuration file to use instead of the system and user files.
+  #[arg(long, value_name = "FILE")]
+  config: Option<std::path::PathBuf>,
+
+  /// Check the configuration and exit.
+  #[arg(long)]
+  check_config: bool,
+
   /// Log JSON lines instead of text.
   #[arg(long)]
   json: bool,
+
+  /// Keep the usage tick running and log the top consumers of each
+  /// resource every few seconds, hot or not.
+  #[arg(long)]
+  top: bool,
 }
 
 /// `MCL_ONFAULT` (Linux 4.4+): lock pages as they're faulted in rather
@@ -103,21 +120,32 @@ fn lock_memory() {
 /// Entry point.
 fn main() -> anyhow::Result<()> {
   let args = Args::parse();
+  let cfg = match &args.config {
+    Some(p) => Config::load(std::slice::from_ref(p)),
+    None => Config::load_default(),
+  }.map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
 
-  if args.enforce {
-    anyhow::bail!("--enforce is not implemented yet");
+  if args.check_config {
+    println!("configuration OK");
+
+    return Ok(());
   }
 
   init_logging(args.json);
+  lock_memory();
 
-  let cfg = Config::default();
   let rt = tokio::runtime::Builder::new_current_thread()
     .enable_time()
     .enable_io()
     .build()?;
-  let observer = observer::Observer::new(cfg)?;
+  let opts = daemon::Options {
+    enforce: args.enforce,
+    top: args.top,
+  };
 
-  lock_memory();
+  rt.block_on(async move {
+    let d = daemon::Daemon::new(cfg, opts).await?;
 
-  rt.block_on(observer.run())
+    d.run().await
+  })
 }

@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Maintainer: Brandon Belna
+pkgname=rgd-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Responsiveness Guardian Daemon: keeps the desktop responsive under load'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Belna-Software-Foundation/rgd'
+license=('GPL-3.0-or-later')
+depends=('systemd>=252' 'gcc-libs' 'glibc')
+makedepends=('git' 'rustup')
+provides=('rgd')
+conflicts=('rgd')
+install=rgd.install
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd rgd
+  printf '0.1.0.r%s.%s' "$(git rev-list --count HEAD)" \
+    "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd rgd
+  cargo build --release --locked -p rgd -p rgctl
+}
+
+check() {
+  cd rgd
+  cargo test --release --locked -p rgd-core
+}
+
+package() {
+  cd rgd
+  install -Dm755 target/release/rgd target/release/rgctl -t "$pkgdir/usr/bin"
+  install -Dm644 contrib/systemd/user/rgd.service \
+    -t "$pkgdir/usr/lib/systemd/user"
+  for d in user.slice.d user-.slice.d user@.service.d; do
+    install -Dm644 "contrib/systemd/system/$d/50-rgd.conf" \
+      -t "$pkgdir/usr/lib/systemd/system/$d"
+  done
+  install -Dm644 contrib/systemd/system/rgd-iocost.service \
+    -t "$pkgdir/usr/lib/systemd/system"
+  install -Dm644 contrib/shell/rgd.{bash,zsh,fish} \
+    -t "$pkgdir/usr/share/rgd/shell"
+  install -Dm644 contrib/config.example.toml -t "$pkgdir/usr/share/doc/rgd"
+  install -Dm644 contrib/man/rgd.1 contrib/man/rgctl.1 \
+    -t "$pkgdir/usr/share/man/man1"
+}
