@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Maintainer: Brandon Belna
 pkgname=rgd-git
-pkgver=0.1.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc='Responsiveness Guardian Daemon: keeps the desktop responsive under load'
 arch=('x86_64' 'aarch64')
@@ -17,7 +17,7 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd rgd
-  printf '0.1.0.r%s.%s' "$(git rev-list --count HEAD)" \
+  printf '1.0.0.r%s.%s' "$(git rev-list --count HEAD)" \
     "$(git rev-parse --short HEAD)"
 }
 

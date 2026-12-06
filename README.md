@@ -1,4 +1,4 @@
-# rgd — Responsiveness Guardian Daemon
+# Responsiveness Guardian Daemon (rgd)
 
 A per-user daemon that keeps the Linux desktop responsive under load. It watches
 whether the session (compositor, shell, audio, input) is stalling, works out
