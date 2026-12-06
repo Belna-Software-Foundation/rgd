@@ -5,29 +5,35 @@ whether the session (compositor, shell, audio, input) is stalling, works out
 which app is using the contested resource, and throttles that app in graduated,
 reversible steps. It runs unprivileged as a systemd user service.
 
-## Using it
-
-rgd runs as a user service and acts by default. With `--dry-run` it only
-logs what it would do, as `[DRY-RUN] would: …`.
+## Install
 
 ```sh
 ./install.sh                  # build, install to /usr/local, start
 journalctl --user -u rgd -f   # watch it
-rgctl status                  # what it changed / tracks
+rgctl status                  # what it changed and tracks
 ```
 
-To watch it without letting it act, run `./install.sh --dry-run` (or put
-`RGD_ARGS=--dry-run` in `~/.config/rgd/rgd.env` and restart it).
-`./install.sh --uninstall` stops and removes it; `./install.sh --help`
-lists the options. `rgctl panic`
-restores everything it changed, with or without the daemon, and stopping the
-service restores everything too.
+Options (`./install.sh --help` lists them all):
 
-Install with the package (`cargo deb -p rgd`, or `contrib/PKGBUILD`),
-which also ships the root drop-ins that give `session.slice` a memory
-floor. Configuration: `~/.config/rgd/config.toml`; every key and its
-default is in `contrib/config.example.toml`. See `man rgd` and
-`man rgctl`.
+- `--with-dropins` also installs the root drop-ins that let
+  `session.slice` keep its memory floor. Recommended.
+- `--dry-run` starts rgd so it only logs what it would do. You can switch
+  to this later by putting `RGD_ARGS=--dry-run` in
+  `~/.config/rgd/rgd.env` and restarting the service.
+- `--uninstall` stops and removes rgd.
+
+To install as a package instead, build it with `cargo deb -p rgd` or
+`contrib/PKGBUILD`. Packages always include the drop-ins.
+
+## Configure
+
+Settings go in `~/.config/rgd/config.toml`. Every key and its default is
+in `contrib/config.example.toml`. See `man rgd` and `man rgctl`.
+
+## Undo
+
+Stopping the service restores everything rgd changed. `rgctl panic` does
+the same, even when the daemon isn't running.
 
 ---
 

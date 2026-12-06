@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The daemon loop.
 //!
-//! - The **fast loop** re-reads the victims' pressure files (session.slice,
+//! - The fast loop re-reads the victims' pressure files (session.slice,
 //!   the compositor unit, the focused app) every 500 ms, 2 s while the user
 //!   is idle, and keeps the hot/calm state per resource.
-//! - The **usage tick** (1 s) runs while anything is hot or tracked: it
+//! - The usage tick (1 s) runs while anything is hot or tracked: it
 //!   walks the tree, names the culprits, feeds the policy engine, and
 //!   carries out what the engine decides through the enforcer.
-//! - **Bus events** (idle, sleep, focus, KWin restarts) arrive from
+//! - Bus events (idle, sleep, focus, KWin restarts) arrive from
 //!   background tasks.
 //!
 //! Every state change is logged with a `mono_ns` field (CLOCK_MONOTONIC),

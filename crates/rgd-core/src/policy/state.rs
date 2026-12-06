@@ -2,16 +2,16 @@
 //! The policy state machine: per tracked target and resource, when to
 //! escalate, when to step down, and when to let go.
 //!
-//! - **Escalate** while the resource is hot and the target qualifies as a
+//! - Escalate while the resource is hot and the target qualifies as a
 //!   culprit: the victim class picks the entry rung, then each next rung
 //!   after its entry time at the current one.
-//! - **Step down** when the limit stops binding (*slack*): one level after
+//! - Step down when the limit stops binding (*slack*): one level after
 //!   `q`, all the way after `3q`. While it still binds, step down one
 //!   level as a probe once the victims have been calm for `q`.
-//! - **Hysteresis**: re-escalating within the window after a step-down
+//! - Hysteresis: re-escalating within the window after a step-down
 //!   doubles `q` (up to `q_max`) and remembers a stable level that the next
 //!   escalation jumps straight to. Ten calm minutes forget both.
-//! - **Untrack** after two minutes at Observe.
+//! - Untrack after two minutes at Observe.
 //!
 //! Pure: the caller feeds usage and pressure in, and turns the events and
 //! desired limits that come out into actions.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hot/calm state of one resource for the session victim.
 //!
-//! - **Hot:** over the last window, `session.slice` stalled at least the
+//! - Hot: over the last window, `session.slice` stalled at least the
 //!   threshold, or the compositor unit at least half of it.
-//! - **Calm:** both stayed below half their own threshold continuously for
+//! - Calm: both stayed below half their own threshold continuously for
 //!   the quiet period.
 //!
 //! In between, the state doesn't change.
