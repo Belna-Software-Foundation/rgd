@@ -655,6 +655,7 @@ class RgdObserver:
       "--",
       str(self.binary),
       "--json",
+      "--dry-run",
     ]
 
     with open(self.log_path, "wb") as out:

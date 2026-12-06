@@ -2,8 +2,9 @@
 # rgd, the Responsiveness Guardian Daemon, as a systemd user service.
 #
 # It runs in session.slice, so it shares the session's memory floor and is
-# never a candidate itself. Dry-run by default: to let it act, put
-#   RGD_ARGS=--enforce
+# never a candidate itself. It acts by default; to only log what it would
+# do, put
+#   RGD_ARGS=--dry-run
 # in ~/.config/rgd/rgd.env and restart it. `rgctl panic` undoes everything.
 [Unit]
 Description=rgd, the Responsiveness Guardian Daemon

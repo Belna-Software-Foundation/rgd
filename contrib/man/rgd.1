@@ -4,7 +4,7 @@
 rgd \- the Responsiveness Guardian Daemon
 .SH SYNOPSIS
 .B rgd
-.RB [ \-\-enforce ]
+.RB [ \-\-dry\-run ]
 .RB [ \-\-json ]
 .RB [ \-\-top ]
 .RB [ \-\-config
@@ -33,14 +33,14 @@ and restored on exit.
 .B rgctl panic
 restores everything without the daemon.
 .PP
-Without
-.B \-\-enforce
+With
+.B \-\-dry\-run
 nothing is changed: every action is logged as
 .BR "[DRY-RUN] would: ..." .
 .SH OPTIONS
 .TP
-.B \-\-enforce
-Apply actions instead of only logging them.
+.B \-\-dry\-run
+Change nothing; log every action as it would have been.
 .TP
 .B \-\-json
 Log JSON lines instead of text.
@@ -67,8 +67,8 @@ an unknown key or an out-of-range value.
 .TP
 .I ~/.config/rgd/rgd.env
 Environment for the user service; set
-.B RGD_ARGS=\-\-enforce
-here to let rgd act.
+.B RGD_ARGS=\-\-dry\-run
+here to have rgd only log what it would do.
 .TP
 .I /usr/share/doc/rgd/config.example.toml
 Every key with its default.

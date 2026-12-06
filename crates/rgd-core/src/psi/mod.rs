@@ -4,6 +4,7 @@
 //! Decisions use deltas of the `total=` counters, never `avg10`, which
 //! smears a one-second spike and takes many seconds to decay.
 
+pub mod headroom;
 pub mod hot;
 pub mod parser;
 pub mod sampler;

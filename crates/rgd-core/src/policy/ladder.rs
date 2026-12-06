@@ -5,15 +5,17 @@
 //! - CPU: L1 weight 20, L2 weight idle, L3 ◆ quota 50% of basis, L4 quota
 //!   25% (at least 10% of a CPU), L5 freeze, L6 kill.
 //! - Memory: L1 ◆ high = current, L2 high 80%, L3 high 60%, L4 freeze.
-//! - I/O: L1 weight 20, L2 ◆ bandwidth 50% of basis, L3 bandwidth 25% (at
-//!   least 1 MiB/s).
+//!   Swap is capped alongside, so the footprint (RAM plus swap) can't
+//!   grow: pages pushed to zram still take RAM, uncharged to the cgroup.
+//! - I/O: L1 weight 20, L2 ◆ bandwidth 50% of basis, L3 bandwidth 25%;
+//!   never below 1 MiB/s, and no cap where the basis is under 1 MiB/s.
 //!
 //! ◆ marks the first absolute rung: where a session victim enters.
 //! Weights only relieve siblings; only absolute limits relieve the
 //! session.
 
 use crate::cgroup::usage::DevNo;
-use crate::enforce::props::CPU_WEIGHT_IDLE;
+use crate::enforce::props::{CPU_WEIGHT_IDLE, INFINITY};
 use crate::psi::Resource;
 
 /// Who is stalling.
@@ -80,6 +82,13 @@ pub struct Basis {
   /// Memory: `memory.current` at L1, bytes.
   pub memory: Option<u64>,
 
+  /// Memory: `memory.swap.current` at L1, bytes.
+  pub swap: Option<u64>,
+
+  /// Memory: `memory.swap.max` at L1, bytes ([`INFINITY`] for `max`).
+  /// rgd's swap cap never goes above it.
+  pub swap_limit: Option<u64>,
+
   /// I/O: mean (read, write) bytes/s per device.
   pub io: Vec<(DevNo, u64, u64)>,
 }
@@ -96,6 +105,9 @@ pub struct Desired {
 
   /// `MemoryHigh`, bytes.
   pub memory_high: Option<u64>,
+
+  /// `MemorySwapMax`, bytes.
+  pub memory_swap_max: Option<u64>,
 
   /// `IOWeight`.
   pub io_weight: Option<u64>,
@@ -118,6 +130,13 @@ pub struct Desired {
 pub struct Limits {
   /// The memory clamp: `MemoryHigh` never goes below this, bytes.
   pub memory_floor: u64,
+
+  /// Room left above the footprint at L1 before the swap cap binds,
+  /// bytes.
+  pub memory_slack: u64,
+
+  /// Cap swap on the memory rungs (not for the focused app).
+  pub swap_cap: bool,
 
   /// I/O weights mean something (io.cost or BFQ on the device).
   pub io_weight_works: bool,
@@ -170,7 +189,25 @@ pub fn desired(level: [u8; 3], basis: &Basis, lim: &Limits) -> Desired {
       _ => 0.6,
     };
 
-    d.memory_high = Some(((l1 as f64 * share) as u64).max(lim.memory_floor));
+    let high = ((l1 as f64 * share) as u64).max(lim.memory_floor);
+
+    d.memory_high = Some(high);
+
+    // Swap may take what the squeeze pushes out, and the slack, but no
+    // more: the footprint stays where it was at L1.
+    if lim.swap_cap
+      && let Some(swap) = basis.swap
+    {
+      let cap = swap
+        .saturating_add(l1.saturating_sub(high))
+        .saturating_add(lim.memory_slack)
+        .div_ceil(16 * MIB)
+        * (16 * MIB);
+
+      if cap < basis.swap_limit.unwrap_or(INFINITY) {
+        d.memory_swap_max = Some(cap);
+      }
+    }
   }
 
   d.freeze |= mem >= 4 && lim.freeze_ok;
@@ -180,15 +217,17 @@ pub fn desired(level: [u8; 3], basis: &Basis, lim: &Limits) -> Desired {
   }
 
   if io >= 2 {
-    let (share, floor) = if io == 2 { (0.5, 0) } else { (0.25, MIB) };
-    let cap = |bps: u64| ((bps as f64 * share) as u64).max(floor).max(1);
+    let share = if io == 2 { 0.5 } else { 0.25 };
+    let cap = |bps: u64| ((bps as f64 * share) as u64).max(MIB);
 
+    // A direction used at under 1 MiB/s isn't what's contending; capping
+    // it near zero would only stall the app.
     for (dev, r, w) in &basis.io {
-      if *r > 0 {
+      if *r >= MIB {
         d.io_read.push((*dev, cap(*r)));
       }
 
-      if *w > 0 {
+      if *w >= MIB {
         d.io_write.push((*dev, cap(*w)));
       }
     }
@@ -207,7 +246,7 @@ pub fn describe(r: Resource, l: u8) -> &'static str {
     (Resource::Cpu, 4) => "CPUQuota 25% of basis",
     (Resource::Cpu, 5) => "freeze",
     (Resource::Cpu, _) => "kill",
-    (Resource::Memory, 1) => "MemoryHigh = current (stop growth)",
+    (Resource::Memory, 1) => "MemoryHigh = current, swap capped",
     (Resource::Memory, 2) => "MemoryHigh 80% of L1",
     (Resource::Memory, 3) => "MemoryHigh 60% of L1",
     (Resource::Memory, _) => "freeze",
@@ -225,6 +264,8 @@ mod tests {
   /// Limits with nothing special.
   const LIM: Limits = Limits {
     memory_floor: 0,
+    memory_slack: 0,
+    swap_cap: false,
     io_weight_works: true,
     freeze_ok: false,
     kill_ok: false,
@@ -281,6 +322,39 @@ mod tests {
     );
   }
 
+  /// Swap is capped so the footprint stays at its L1 size: the squeeze
+  /// may move pages to swap, and no more. Never above the unit's own
+  /// limit, and not at all without `swap_cap`. Caps round up to 16 MiB.
+  #[test]
+  fn swap_follows_the_squeeze() {
+    let b = Basis {
+      memory: Some(1600 * MIB),
+      swap: Some(190 * MIB),
+      swap_limit: Some(INFINITY),
+      ..Basis::default()
+    };
+    let lim = Limits {
+      memory_slack: 64 * MIB,
+      swap_cap: true,
+      ..LIM
+    };
+    let swap_max = |level: [u8; 3], b: &Basis, lim: &Limits| {
+      desired(level, b, lim).memory_swap_max
+    };
+
+    assert_eq!(swap_max([0, 1, 0], &b, &lim), Some(256 * MIB));
+    assert_eq!(swap_max([0, 2, 0], &b, &lim), Some(576 * MIB));
+
+    let tight = Basis {
+      swap_limit: Some(300 * MIB),
+      ..b.clone()
+    };
+
+    assert_eq!(swap_max([0, 1, 0], &tight, &lim), Some(256 * MIB));
+    assert_eq!(swap_max([0, 2, 0], &tight, &lim), None);
+    assert_eq!(swap_max([0, 1, 0], &b, &LIM), None);
+  }
+
   /// Freeze and kill need their opt-ins.
   #[test]
   fn opt_ins() {
@@ -317,7 +391,7 @@ mod tests {
   #[test]
   fn io() {
     let b = Basis {
-      io: vec![((259, 0), 0, 100 * MIB), ((8, 0), 2 * MIB, 0)],
+      io: vec![((259, 0), MIB / 2, 100 * MIB), ((8, 0), 2 * MIB, 0)],
       ..Basis::default()
     };
     let d2 = desired([0, 0, 2], &b, &LIM);

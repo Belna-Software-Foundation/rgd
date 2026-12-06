@@ -10,9 +10,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rgd_core::cgroup::Usage;
 use rgd_core::cgroup::control::process_count;
 use rgd_core::cgroup::unit::AppIdentity;
-use rgd_core::cgroup::usage::mem_total;
+use rgd_core::cgroup::usage::{mem_total, swap_used};
 use rgd_core::cgroup::{
   CGROUP_ROOT, DeviceFilter, Placement, leaves, read_usage, user_manager_root,
 };
@@ -67,7 +68,7 @@ fn describe(r: Resource, c: &Consumer, basis: Basis, window_s: u64) -> String {
 
   match (r, basis) {
     (Resource::Memory, Basis::Resident) => format!(
-      "resident {} ({} of system anon+shmem)",
+      "holds {} ({} of system anon+shmem+swap)",
       fmt_bytes(c.amount),
       pct.unwrap_or_else(|| "?".into())
     ),
@@ -113,6 +114,9 @@ pub struct Blame {
 
   /// While memory is hot: since when nobody has qualified by growth.
   no_growth_since: Option<u64>,
+
+  /// Leaves that would qualify but are paging back in, per resource.
+  refaulting: [HashSet<PathBuf>; 3],
 
   /// Display names from `.desktop` files, by app id.
   names: HashMap<String, Option<String>>,
@@ -185,6 +189,7 @@ impl Blame {
       fallback_after_ns: c.memory_fallback_after_s * SEC,
       culprits: Default::default(),
       no_growth_since: None,
+      refaulting: Default::default(),
       names: HashMap::new(),
     })
   }
@@ -193,7 +198,10 @@ impl Blame {
   pub fn sample(&mut self, now: u64) {
     let root = self.domain.root().to_owned();
     let system = match read_usage(&root, &mut self.devices) {
-      Ok(u) => u,
+      Ok(u) => Usage {
+        swap: swap_used(),
+        ..u
+      },
       Err(e) => {
         debug!("reading root usage: {e}");
 
@@ -208,16 +216,10 @@ impl Blame {
     self.attributor.update(now, system, samples);
   }
 
-  /// Forget all history, when the usage tick stops.
-  pub fn clear(&mut self) {
-    self.attributor.clear();
-    self.culprits = Default::default();
-    self.no_growth_since = None;
-  }
-
   /// `r` turned calm: drop its culprits without logging each.
   pub fn calm(&mut self, r: Resource) {
     self.culprits[r.index()].clear();
+    self.refaulting[r.index()].clear();
 
     if r == Resource::Memory {
       self.no_growth_since = None;
@@ -226,7 +228,17 @@ impl Blame {
 
   /// The culprits for hot resource `r` right now, with how they
   /// qualified.
-  fn qualified(&mut self, now: u64, r: Resource) -> Vec<(Qualified, Basis)> {
+  ///
+  /// Memory: `sticky` holds the targets already on the memory ladder. One
+  /// of them among the largest resident consumers, holding at least the
+  /// minimum share, stays a culprit without growing: a hog held at its
+  /// limit stops growing, and must not drop off the ladder for it.
+  fn qualified(
+    &mut self,
+    now: u64,
+    r: Resource,
+    sticky: &HashSet<PathBuf>,
+  ) -> Vec<(Qualified, Basis)> {
     let ranked = self.attributor.rank(r);
 
     if ranked.is_empty() {
@@ -235,14 +247,45 @@ impl Blame {
 
     let q = qualify(r, &ranked, &self.criteria);
 
+    self.note_refaulting(now, r, &ranked);
+
     if r != Resource::Memory {
       return q.into_iter().map(|q| (q, Basis::Share)).collect();
     }
 
-    if !q.is_empty() {
-      self.no_growth_since = None;
+    let mut out: Vec<(Qualified, Basis)> =
+      q.into_iter().map(|q| (q, Basis::Growth)).collect();
 
-      return q.into_iter().map(|q| (q, Basis::Growth)).collect();
+    if !out.is_empty() {
+      self.no_growth_since = None;
+    }
+
+    for (i, c) in self
+      .attributor
+      .top_resident(self.criteria.top_k)
+      .into_iter()
+      .enumerate()
+    {
+      let held = self
+        .domain
+        .target(&c.path, Resource::Memory)
+        .is_some_and(|t| sticky.contains(&t.path));
+      let big = c.share.is_some_and(|s| s >= self.criteria.min_share);
+      let listed = out.iter().any(|(q, _)| q.consumer.path == c.path);
+
+      if held && big && !listed {
+        out.push((
+          Qualified {
+            rank: i + 1,
+            consumer: c,
+          },
+          Basis::Resident,
+        ));
+      }
+    }
+
+    if !out.is_empty() {
+      return out;
     }
 
     let since = *self.no_growth_since.get_or_insert(now);
@@ -263,6 +306,54 @@ impl Blame {
       }
       _ => Vec::new(),
     }
+  }
+
+  /// Log, once each, the leaves among the top consumers of `r` that would
+  /// qualify but are mostly paging back in.
+  fn note_refaulting(&mut self, now: u64, r: Resource, ranked: &[Consumer]) {
+    if r == Resource::Cpu {
+      return;
+    }
+
+    let c = self.criteria;
+    let now_set: Vec<Consumer> = ranked
+      .iter()
+      .take(c.top_k)
+      .filter(|x| x.refaulting())
+      .filter(|x| match r {
+        Resource::Memory => x.amount >= c.min_growth,
+        _ => x.share.is_some_and(|s| s >= c.min_share),
+      })
+      .cloned()
+      .collect();
+    let paths: HashSet<PathBuf> =
+      now_set.iter().map(|x| x.path.clone()).collect();
+
+    for x in &now_set {
+      if self.refaulting[r.index()].contains(&x.path) {
+        continue;
+      }
+
+      let cgroup = self.domain.short(&x.path);
+      let app = self.app_label(&x.path);
+
+      info!(
+        event = "refaulting",
+        resource = r.as_str(),
+        cgroup,
+        amount = x.amount,
+        refault = x.refault,
+        mono_ns = now,
+        "[{}] {cgroup} {app} is paging back in (~{} of {} per {} s): a \
+         victim, not a culprit",
+        r.label(),
+        fmt_bytes(x.refault),
+        fmt_bytes(x.amount),
+        self.window_s,
+      );
+    }
+
+    self.refaulting[r.index()] = paths;
   }
 
   /// The domain.
@@ -296,14 +387,15 @@ impl Blame {
 
   /// Work out the culprits for hot resource `r` (with the session stalling
   /// `session_ms` per second) and log the changes. Returns the culprits in
-  /// reach.
+  /// reach. `sticky`: targets already on the memory ladder.
   pub fn report(
     &mut self,
     now: u64,
     r: Resource,
     session_ms: u64,
+    sticky: &HashSet<PathBuf>,
   ) -> Vec<PathBuf> {
-    let found = self.qualified(now, r);
+    let found = self.qualified(now, r, sticky);
     let paths: HashSet<PathBuf> =
       found.iter().map(|(q, _)| q.consumer.path.clone()).collect();
 
@@ -458,6 +550,7 @@ mod tests {
       path: PathBuf::from("/x"),
       amount: 24e6,
       share: Some(0.87),
+      refault: 0.0,
     };
 
     assert_eq!(

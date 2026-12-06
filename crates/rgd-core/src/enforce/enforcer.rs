@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 use super::ledger::{Ledger, unix_now};
 use super::props::{
   CPU_QUOTA, CPU_WEIGHT, CPU_WEIGHT_IDLE, INFINITY, IO_READ_BW, IO_WEIGHT,
-  IO_WRITE_BW, MEMORY_HIGH, PropValue, dev_path, files_for, restore_file,
-  write_cgroupfs,
+  IO_WRITE_BW, MEMORY_HIGH, MEMORY_SWAP_MAX, PropValue, dev_path, files_for,
+  restore_file, write_cgroupfs,
 };
 use super::restore::{Outcome, Restorer};
 use super::systemd::Systemd;
@@ -83,7 +83,7 @@ fn show_scalar(prop: &str, v: u64) -> String {
   match (prop, v) {
     (_, INFINITY) => "max".to_owned(),
     (CPU_WEIGHT, CPU_WEIGHT_IDLE) => "idle".to_owned(),
-    (MEMORY_HIGH, _) => format!("{}MiB", v >> 20),
+    (MEMORY_HIGH | MEMORY_SWAP_MAX, _) => format!("{}MiB", v >> 20),
     (CPU_QUOTA, _) => format!("{:.0}%", v as f64 / 10_000.0),
     _ => v.to_string(),
   }
@@ -143,7 +143,7 @@ fn device_list(list: &[(DevNo, u64)]) -> Vec<(String, u64)> {
 }
 
 /// The properties `d` sets, in a fixed order; `None` for left alone.
-fn props_of(d: &Desired) -> [(&'static str, Option<PropValue>); 6] {
+fn props_of(d: &Desired) -> [(&'static str, Option<PropValue>); 7] {
   let devices = |l: &[(DevNo, u64)]| {
     (!l.is_empty()).then(|| PropValue::Devices(device_list(l)))
   };
@@ -152,6 +152,7 @@ fn props_of(d: &Desired) -> [(&'static str, Option<PropValue>); 6] {
     (CPU_WEIGHT, d.cpu_weight.map(PropValue::U64)),
     (CPU_QUOTA, d.cpu_quota.map(PropValue::U64)),
     (MEMORY_HIGH, d.memory_high.map(PropValue::U64)),
+    (MEMORY_SWAP_MAX, d.memory_swap_max.map(PropValue::U64)),
     (IO_WEIGHT, d.io_weight.map(PropValue::U64)),
     (IO_READ_BW, devices(&d.io_read)),
     (IO_WRITE_BW, devices(&d.io_write)),

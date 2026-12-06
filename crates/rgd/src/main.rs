@@ -3,8 +3,8 @@
 //!
 //! Watches whether the session (compositor, shell, audio, input) is
 //! stalling, works out which app is using the contested resource, and
-//! throttles it in graduated, reversible steps. Dry-run is the default:
-//! `--enforce` is the explicit opt-in.
+//! throttles it in graduated, reversible steps. It acts by default;
+//! `--dry-run` only logs what it would do.
 
 mod api;
 mod blame;
@@ -28,8 +28,12 @@ use tracing_subscriber::EnvFilter;
   about = "Responsiveness Guardian Daemon (systemd user service)"
 )]
 struct Args {
-  /// Apply actions instead of logging `[DRY-RUN] would: …`.
+  /// Change nothing: log every action as `[DRY-RUN] would: …` instead.
   #[arg(long)]
+  dry_run: bool,
+
+  /// Accepted for older `rgd.env` files: acting is the default now.
+  #[arg(long, hide = true)]
   enforce: bool,
 
   /// Configuration file to use instead of the system and user files.
@@ -123,7 +127,8 @@ fn main() -> anyhow::Result<()> {
   let cfg = match &args.config {
     Some(p) => Config::load(std::slice::from_ref(p)),
     None => Config::load_default(),
-  }.map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
+  }
+  .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
 
   if args.check_config {
     println!("configuration OK");
@@ -139,7 +144,7 @@ fn main() -> anyhow::Result<()> {
     .enable_io()
     .build()?;
   let opts = daemon::Options {
-    enforce: args.enforce,
+    dry_run: args.dry_run,
     top: args.top,
   };
 

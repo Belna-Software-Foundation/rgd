@@ -108,6 +108,11 @@ pub fn explain(query: &str) -> Result<()> {
     read_or_dash(&path, "memory.high")
   );
   println!(
+    "swap:        current {} MiB, max {}",
+    u.swap.unwrap_or(0) >> 20,
+    read_or_dash(&path, "memory.swap.max")
+  );
+  println!(
     "cpu:         weight {}, idle {}, max {}",
     read_or_dash(&path, "cpu.weight"),
     read_or_dash(&path, "cpu.idle"),

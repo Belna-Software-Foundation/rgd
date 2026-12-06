@@ -112,20 +112,25 @@ pub struct SampleConfig {
   /// Fast loop interval while the user is idle, ms.
   pub idle_interval_ms: u64,
 
-  /// Usage tick interval, while it runs, ms.
+  /// Usage tick interval while anything is hot or tracked, ms.
   pub usage_tick_ms: u64,
+
+  /// Usage tick interval otherwise, ms. The walk always runs, so the
+  /// culprit is already known when something turns hot.
+  pub calm_usage_tick_ms: u64,
 
   /// Window the hot test looks back over, ms.
   pub window_ms: u64,
 }
 
 impl Default for SampleConfig {
-  /// 500 ms (2 s idle), usage every 1 s, 1 s window.
+  /// 500 ms (2 s idle), usage every 1 s (2 s while calm), 1 s window.
   fn default() -> Self {
     SampleConfig {
       interval_ms: 500,
       idle_interval_ms: 2000,
       usage_tick_ms: 1000,
+      calm_usage_tick_ms: 2000,
       window_ms: 1000,
     }
   }
@@ -423,6 +428,37 @@ impl Default for FocusConfig {
   }
 }
 
+/// `headroom.*`: memory counts as hot before RAM runs out, not only once
+/// the session stalls.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HeadroomConfig {
+  /// Use headroom at all.
+  pub enabled: bool,
+
+  /// Tight below this share of RAM available (written as %).
+  #[serde(deserialize_with = "pct")]
+  pub reserve: f64,
+
+  /// Tight when `MemAvailable` would run out within this, s.
+  pub horizon_s: u64,
+
+  /// Only a drain at least this fast counts for the horizon, MiB/s.
+  pub min_drain_mib_s: u64,
+}
+
+impl Default for HeadroomConfig {
+  /// On; 10% of RAM, 5 s at ≥ 256 MiB/s.
+  fn default() -> Self {
+    HeadroomConfig {
+      enabled: true,
+      reserve: 0.10,
+      horizon_s: 5,
+      min_drain_mib_s: 256,
+    }
+  }
+}
+
 /// `resume.*`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -562,6 +598,9 @@ pub struct Config {
   /// `focus.*`.
   pub focus: FocusConfig,
 
+  /// `headroom.*`.
+  pub headroom: HeadroomConfig,
+
   /// `resume.*`.
   pub resume: ResumeConfig,
 
@@ -603,6 +642,7 @@ impl Default for Config {
       quiet: QuietConfig::default(),
       idle: IdleConfig::default(),
       focus: FocusConfig::default(),
+      headroom: HeadroomConfig::default(),
       resume: ResumeConfig::default(),
       bus: BusConfig::default(),
       baseline: BaselineConfig::default(),
@@ -774,10 +814,19 @@ impl Config {
       "baseline.session_memory_low",
       self.baseline.session_memory_low,
     )?;
+    share("headroom.reserve", self.headroom.reserve)?;
+
+    if self.headroom.horizon_s == 0 {
+      return bad("headroom.horizon_s must be > 0".into());
+    }
 
     let s = &self.sample;
 
-    if s.interval_ms == 0 || s.idle_interval_ms == 0 || s.usage_tick_ms == 0 {
+    if s.interval_ms == 0
+      || s.idle_interval_ms == 0
+      || s.usage_tick_ms == 0
+      || s.calm_usage_tick_ms == 0
+    {
       return bad("sample intervals must be > 0".into());
     }
 

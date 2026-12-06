@@ -7,19 +7,21 @@ reversible steps. It runs unprivileged as a systemd user service.
 
 ## Using it
 
-rgd runs as a user service and is **dry-run by default**: it logs what it
-would do as `[DRY-RUN] would: …` and changes nothing.
+rgd runs as a user service and acts by default. With `--dry-run` it only
+logs what it would do, as `[DRY-RUN] would: …`.
 
 ```sh
-cargo build --release -p rgd -p rgctl
-systemctl --user start rgd            # after installing (see below)
-journalctl --user -u rgd -f           # watch it
-rgctl status                          # what it changed / tracks
+./install.sh                  # build, install to /usr/local, start
+journalctl --user -u rgd -f   # watch it
+rgctl status                  # what it changed / tracks
 ```
 
-To let it act, put `RGD_ARGS=--enforce` in `~/.config/rgd/rgd.env` and
-restart it. `rgctl panic` restores everything it changed, with or without
-the daemon, and stopping the service restores everything too.
+To watch it without letting it act, run `./install.sh --dry-run` (or put
+`RGD_ARGS=--dry-run` in `~/.config/rgd/rgd.env` and restart it).
+`./install.sh --uninstall` stops and removes it; `./install.sh --help`
+lists the options. `rgctl panic`
+restores everything it changed, with or without the daemon, and stopping the
+service restores everything too.
 
 Install with the package (`cargo deb -p rgd`, or `contrib/PKGBUILD`),
 which also ships the root drop-ins that give `session.slice` a memory

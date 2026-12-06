@@ -25,6 +25,9 @@ pub const CPU_QUOTA: &str = "CPUQuotaPerSecUSec";
 /// `MemoryHigh` (`t`, bytes).
 pub const MEMORY_HIGH: &str = "MemoryHigh";
 
+/// `MemorySwapMax` (`t`, bytes).
+pub const MEMORY_SWAP_MAX: &str = "MemorySwapMax";
+
 /// `MemoryLow` (`t`, bytes).
 pub const MEMORY_LOW: &str = "MemoryLow";
 
@@ -116,6 +119,7 @@ pub fn files_for(prop: &str) -> &'static [&'static str] {
     CPU_WEIGHT => &["cpu.weight", "cpu.idle"],
     CPU_QUOTA => &["cpu.max"],
     MEMORY_HIGH => &["memory.high"],
+    MEMORY_SWAP_MAX => &["memory.swap.max"],
     MEMORY_LOW => &["memory.low"],
     IO_WEIGHT => &["io.weight"],
     IO_READ_BW | IO_WRITE_BW => &["io.max"],
@@ -174,6 +178,9 @@ pub fn write_cgroupfs(
     }
     (MEMORY_HIGH, PropValue::U64(v)) => {
       control::write(path, "memory.high", &bytes_or_max(*v))
+    }
+    (MEMORY_SWAP_MAX, PropValue::U64(v)) => {
+      control::write(path, "memory.swap.max", &bytes_or_max(*v))
     }
     (MEMORY_LOW, PropValue::U64(v)) => {
       let v = if *v == INFINITY { 0 } else { *v };

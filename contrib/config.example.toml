@@ -19,6 +19,7 @@ enable_kill = false
 interval_ms = 500         # fast loop: how often session pressure is read
 idle_interval_ms = 2000   # the same while the user is idle
 usage_tick_ms = 1000      # usage walk, while anything is hot or tracked
+calm_usage_tick_ms = 2000 # usage walk otherwise (it always runs)
 window_ms = 1000          # the hot test looks back this far
 
 [hot.session]             # session.slice `some` stall; compositor: half
@@ -74,6 +75,16 @@ threshold_multiplier = 2.0
 
 [focus]
 grace_s = 5
+
+# Memory counts as hot before RAM runs out: when MemAvailable is under the
+# reserve, or draining fast enough to run out within the horizon. Memory
+# PSI only rises once RAM is already full, which is too late to keep the
+# desktop responsive.
+[headroom]
+enabled = true
+reserve = 10.0            # % of RAM
+horizon_s = 5
+min_drain_mib_s = 256     # slower drains only count at the reserve
 
 [resume]
 blackout_s = 10

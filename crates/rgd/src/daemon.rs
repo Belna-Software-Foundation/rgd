@@ -38,6 +38,7 @@ use rgd_core::policy::{
   Context, Engine, EngineConfig, Event, Reach, Target, TargetUsage,
 };
 use rgd_core::protect::focus::{BUS_NAME, FocusSource, KwinFocus};
+use rgd_core::psi::headroom::{self, Headroom, MemInfo, Tight};
 use rgd_core::psi::{
   HotTracker, PressureSet, Resource, SessionStall, Stall, StallWindow,
   Transition,
@@ -46,7 +47,7 @@ use serde_json::json;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{Interval, MissedTickBehavior, interval};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use zbus::Connection;
 
 use crate::api;
@@ -130,8 +131,8 @@ impl Watched {
 /// Command-line switches the daemon needs.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
-  /// `--enforce`.
-  pub enforce: bool,
+  /// `--dry-run`.
+  pub dry_run: bool,
 
   /// `--top`.
   pub top: bool,
@@ -189,8 +190,25 @@ pub struct Daemon {
   /// Latest session stall share per resource.
   session_share: [f64; 3],
 
-  /// The usage tick, while it runs.
+  /// The usage tick. It always runs: every `calm_usage_tick_ms` while
+  /// calm, every `usage_tick_ms` while anything is hot or tracked.
   usage: Option<Interval>,
+
+  /// The usage tick's current period.
+  usage_period: Duration,
+
+  /// `/proc/meminfo`, for headroom (none when headroom is off).
+  meminfo: Option<MemInfo>,
+
+  /// Memory headroom state.
+  headroom: Headroom,
+
+  /// Headroom limits.
+  headroom_lim: headroom::Limits,
+
+  /// Run an engine pass right after this fast tick (headroom turned
+  /// tight).
+  kick: bool,
 
   /// Usage ticks since the tick last started.
   usage_ticks: u64,
@@ -262,9 +280,9 @@ impl Daemon {
       .expect("session.slice has a parent")
       .to_owned();
     let timeout = Duration::from_millis(cfg.bus.timeout_ms);
-    let conn = match tokio::time::timeout(
-      timeout * 4, Connection::session()
-    ).await {
+    let conn = match tokio::time::timeout(timeout * 4, Connection::session())
+      .await
+    {
       Ok(Ok(c)) => Some(c),
       Ok(Err(e)) => {
         warn!("session bus unavailable ({e}): cgroupfs only, no focus, no API");
@@ -279,15 +297,16 @@ impl Daemon {
     };
     let user_sd = conn.clone().map(|c| Systemd::on(c, timeout));
     let system_sd = Systemd::system(timeout * 4).await.ok();
-    let ledger = Ledger::default_location().context(
-      "locating the ledger directory"
-    )?;
+    let ledger =
+      Ledger::default_location().context("locating the ledger directory")?;
     let reconciled = Restorer {
       systemd: user_sd.as_ref(),
       ledger: &ledger,
       root: root.clone(),
       manager: manager.clone(),
-    }.restore_all().await;
+    }
+    .restore_all()
+    .await;
 
     if !reconciled.restored.is_empty() || !reconciled.fell_back.is_empty() {
       info!(
@@ -333,7 +352,7 @@ impl Daemon {
       );
     }
 
-    let dry_run = !opts.enforce || layout.observe_only.is_some();
+    let dry_run = opts.dry_run || layout.observe_only.is_some();
     let enforcer = Enforcer::new(
       user_sd,
       ledger,
@@ -349,13 +368,8 @@ impl Daemon {
       info!("enforcing");
     }
 
-    startup::baseline(
-      &cfg,
-      &enforcer,
-      ram,
-      &co,
-      layout.observe_only.is_some()
-    ).await;
+    startup::baseline(&cfg, &enforcer, ram, &co, layout.observe_only.is_some())
+      .await;
 
     let guard = if cfg.memory.oomd_handoff {
       info!("oomd guard off (memory.oomd_handoff = true)");
@@ -368,7 +382,8 @@ impl Daemon {
         &root,
         &manager,
         &cfg.enforce.slices,
-      ).await;
+      )
+      .await;
       let duration = configured_duration_s();
 
       if watched.is_empty() {
@@ -388,14 +403,12 @@ impl Daemon {
 
       Guard::new(watched, duration)
     };
-    let session = Watched::cgroup(&session_dir).context(
-      "opening session.slice pressure files"
-    )?;
+    let session = Watched::cgroup(&session_dir)
+      .context("opening session.slice pressure files")?;
     let system = Watched {
       path: PathBuf::from("/proc/pressure"),
-      files: PressureSet::open_system().context(
-        "opening /proc/pressure (is PSI enabled?)"
-      )?,
+      files: PressureSet::open_system()
+        .context("opening /proc/pressure (is PSI enabled?)")?,
       window: StallWindow::default(),
     };
     let compositor = layout
@@ -404,6 +417,37 @@ impl Daemon {
       .and_then(|c| Watched::cgroup(c).ok());
     let blame = Blame::new(&cfg, &own)?;
     let hot = cfg.hot.session;
+    let hr = &cfg.headroom;
+    let headroom_lim = headroom::Limits {
+      reserve: (ram as f64 * hr.reserve) as u64,
+      horizon_ns: hr.horizon_s * SEC,
+      min_drain: (hr.min_drain_mib_s << 20) as f64,
+      quiet_ns: cfg.quiet.q_s * SEC,
+    };
+    let meminfo = if hr.enabled {
+      match MemInfo::open() {
+        Ok(m) => {
+          info!(
+            "headroom: memory counts as hot below {} MiB available, or when \
+             it would run out within {} s at ≥ {} MiB/s",
+            headroom_lim.reserve >> 20,
+            hr.horizon_s,
+            hr.min_drain_mib_s
+          );
+
+          Some(m)
+        }
+        Err(e) => {
+          warn!("headroom off: cannot read /proc/meminfo ({e})");
+
+          None
+        }
+      }
+    } else {
+      info!("headroom off (headroom.enabled = false)");
+
+      None
+    };
 
     info!(
       "thresholds: cpu {:.0}%, memory {:.0}%, io {:.0}% `some` over {} ms \
@@ -431,6 +475,11 @@ impl Daemon {
       focused_hot: Default::default(),
       session_share: [0.0; 3],
       usage: None,
+      usage_period: Duration::ZERO,
+      meminfo,
+      headroom: Headroom::default(),
+      headroom_lim,
+      kick: false,
       usage_ticks: 0,
       blame,
       enforcer,
@@ -545,6 +594,10 @@ impl Daemon {
         _ = int.recv() => break,
       }
 
+      if std::mem::take(&mut self.kick) {
+        self.usage_tick_fired().await;
+      }
+
       if self.fast_period() != period {
         period = self.fast_period();
         fast = interval(period);
@@ -560,10 +613,9 @@ impl Daemon {
       src.stop().await;
     }
 
-    match tokio::time::timeout(
-      SHUTDOWN_TIMEOUT,
-      self.enforcer.release_all()
-    ).await {
+    match tokio::time::timeout(SHUTDOWN_TIMEOUT, self.enforcer.release_all())
+      .await
+    {
       Ok(out) => {
         for f in &out.failed {
           warn!("restore failed: {f}");
@@ -620,6 +672,8 @@ impl Daemon {
 
       info!(event = "blackout", mono_ns = now, "resume blackout over");
     }
+
+    self.sample_headroom(now);
 
     let window_ns = self.cfg.sample.window_ms * MS;
     let session = self.session.sample(now, window_ns)?;
@@ -681,12 +735,8 @@ impl Daemon {
         session: f.get(r),
         compositor: None,
       };
-      let change = self.focused_hot[i].update(
-        now,
-        stall,
-        base * mult,
-        quiet_ns
-      );
+      let change =
+        self.focused_hot[i].update(now, stall, base * mult, quiet_ns);
 
       if let Some(change) = change {
         log_change(now, r, "focused app", change, stall, None);
@@ -695,7 +745,8 @@ impl Daemon {
 
     if now.saturating_sub(self.last_api_push) >= SEC {
       self.last_api_push = now;
-      self.api
+      self
+        .api
         .lock()
         .expect("API state lock")
         .push_pressure(now, session.share);
@@ -722,49 +773,122 @@ impl Daemon {
     self.update_protected();
   }
 
-  /// Start the usage tick while anything is hot or tracked (or always, with
-  /// `--top`); stop it otherwise.
+  /// Keep the usage tick at the fast period while anything is hot or
+  /// tracked (or always, with `--top`), and the calm period otherwise.
+  /// While headroom presses, walk on every fast-loop tick: a hog filling
+  /// RAM at GiB/s has to rank within half a second.
   fn set_usage_tick(&mut self, now: u64) {
-    let want = self.opts.top
+    let busy = self.opts.top
+      || self.headroom.is_tight()
       || self.hot.iter().any(HotTracker::is_hot)
       || self.focused_hot.iter().any(HotTracker::is_hot)
       || self.engine.tracked().next().is_some();
+    let ms = if self.headroom.is_pressing() {
+      self
+        .cfg
+        .sample
+        .interval_ms
+        .min(self.cfg.sample.usage_tick_ms)
+    } else if busy {
+      self.cfg.sample.usage_tick_ms
+    } else {
+      self.cfg.sample.calm_usage_tick_ms
+    };
+    let period = Duration::from_millis(ms);
 
-    if want == self.usage.is_some() {
+    if period == self.usage_period && self.usage.is_some() {
       return;
     }
 
-    if want {
-      let mut i = interval(
-        Duration::from_millis(self.cfg.sample.usage_tick_ms)
-      );
+    let mut i = interval(period);
 
-      i.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    i.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-      self.usage = Some(i);
-      self.usage_ticks = 0;
-    } else {
-      self.usage = None;
-      self.blame.clear();
-      self.guard.clear();
-      self.majfault = None;
-    }
+    self.usage = Some(i);
+    self.usage_period = period;
 
-    let state = if want { "on" } else { "off" };
-
-    info!(
+    debug!(
       event = "usage_tick",
-      state,
+      period_ms = ms,
       mono_ns = now,
-      "usage tick {state}"
+      "usage tick every {ms} ms"
     );
+  }
+
+  /// Read memory headroom; log and act on a change.
+  fn sample_headroom(&mut self, now: u64) {
+    let Some(m) = &self.meminfo else {
+      return;
+    };
+    let Ok(avail) = m.available() else {
+      return;
+    };
+    let Some(change) = self.headroom.update(now, avail, &self.headroom_lim)
+    else {
+      return;
+    };
+    let r = self.headroom.latest();
+    let avail_mib = r.available >> 20;
+    let drain_mib = (r.drain / (1 << 20) as f64).round() as i64;
+
+    match change {
+      headroom::Change::Tight(why) => {
+        let what = match why {
+          Tight::Reserve => {
+            format!("under the {} MiB reserve", self.headroom_lim.reserve >> 20)
+          }
+          Tight::Draining(left) => {
+            format!("falling {drain_mib} MiB/s, out in {left:.1}s")
+          }
+        };
+
+        warn!(
+          event = "state",
+          resource = "memory",
+          victim = "headroom",
+          state = "hot",
+          available_mib = avail_mib,
+          drain_mib_s = drain_mib,
+          mono_ns = now,
+          "[mem tight: {avail_mib} MiB available, {what}] acting before RAM \
+           runs out"
+        );
+
+        self.kick = true;
+      }
+      headroom::Change::Clear { tight_for_ns } => {
+        let s = tight_for_ns as f64 / 1e9;
+
+        info!(
+          event = "state",
+          resource = "memory",
+          victim = "headroom",
+          state = "calm",
+          available_mib = avail_mib,
+          tight_for_s = s,
+          mono_ns = now,
+          "[mem headroom clear after {s:.1}s: {avail_mib} MiB available]"
+        );
+
+        if !self.hot[Resource::Memory.index()].is_hot() && !self.swap_routed {
+          self.blame.calm(Resource::Memory);
+        }
+      }
+    }
+  }
+
+  /// Memory is short: headroom tight, or under twice the reserve. A
+  /// binding memory limit isn't probed down then.
+  fn memory_short(&self) -> bool {
+    self.meminfo.is_some()
+      && (self.headroom.is_tight()
+        || self.headroom.latest().available < 2 * self.headroom_lim.reserve)
   }
 
   /// Update swap routing: session I/O hot while it pages back in.
   fn update_swap_routing(&mut self, now: u64) {
-    let stat = std::fs::read_to_string(
-      self.session_dir.join("memory.stat")
-    ).unwrap_or_default();
+    let stat = std::fs::read_to_string(self.session_dir.join("memory.stat"))
+      .unwrap_or_default();
     let Some(count) = flat_key(&stat, "pgmajfault") else {
       return;
     };
@@ -846,7 +970,8 @@ impl Daemon {
       session_hot[r.index()] = self.hot[r.index()].is_hot();
     }
 
-    session_hot[Resource::Memory.index()] |= self.swap_routed;
+    session_hot[Resource::Memory.index()] |=
+      self.swap_routed || self.headroom.is_pressing();
 
     let focused_hot: [bool; 3] = std::array::from_fn(|i| {
       self.focused_hot[i].is_hot() && !session_hot[i] && self.focus.is_some()
@@ -860,7 +985,14 @@ impl Daemon {
         continue;
       }
 
-      let leaves = self.blame.report(now, r, ms_per_s(self.session_share[i]));
+      let sticky: HashSet<PathBuf> = self
+        .engine
+        .tracked()
+        .filter(|t| t.level[i] > 0)
+        .map(|t| t.target.path.clone())
+        .collect();
+      let share = ms_per_s(self.session_share[i]);
+      let leaves = self.blame.report(now, r, share, &sticky);
       let mut seen = HashSet::new();
 
       for leaf in leaves {
@@ -868,11 +1000,9 @@ impl Daemon {
           continue;
         };
         let unit = Placement::of(&self.root, &t.path).unit_name();
-        let extra = unit.as_deref().is_some_and(
-          |u| self.cfg.extra_protected(u)
-        );
-        let omit
-           = self.preference(&leaf) == Some(Preference::Omit)
+        let extra =
+          unit.as_deref().is_some_and(|u| self.cfg.extra_protected(u));
+        let omit = self.preference(&leaf) == Some(Preference::Omit)
           || self.preference(&t.path) == Some(Preference::Omit);
 
         if extra || omit {
@@ -924,6 +1054,8 @@ impl Daemon {
       oomd_relax,
       oomd_hold,
       swap_free: swap_free(),
+      urgent: [false, self.headroom.is_pressing(), false],
+      memory_short: self.memory_short(),
     };
     let events = self.engine.tick(&ctx);
 
@@ -957,9 +1089,8 @@ impl Daemon {
       return (relax, hold);
     }
 
-    let watched: Vec<PathBuf> = self.guard.watched().map(
-      |w| w.path.clone()
-    ).collect();
+    let watched: Vec<PathBuf> =
+      self.guard.watched().map(|w| w.path.clone()).collect();
 
     for w in watched {
       let Some(full) = read_full_us(&w) else {
@@ -1177,6 +1308,7 @@ impl Daemon {
           "cpu_weight": d.cpu_weight,
           "cpu_quota_us_per_s": d.cpu_quota,
           "memory_high": d.memory_high,
+          "memory_swap_max": d.memory_swap_max,
           "io_weight": d.io_weight,
           "frozen": d.freeze,
           "dry_run": self.enforcer.dry_run(),
@@ -1236,6 +1368,7 @@ impl Daemon {
         self.blackout_until = Some(now + s * SEC);
         self.session.window.clear();
         self.system.window.clear();
+        self.headroom.clear_samples();
 
         if let Some(c) = &mut self.compositor {
           c.window.clear();

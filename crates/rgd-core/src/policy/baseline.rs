@@ -51,7 +51,12 @@ pub fn plan(
   let mut out = Vec::new();
   let mut push = |unit: &str, prop: &'static str, want: u64| {
     let now = have(unit, prop);
-    let same = now == want;
+    // The kernel rounds memory.low to a page, so a value set before reads
+    // back a little under what was asked (within 0.1%).
+    let same = now == want
+      || (prop == MEMORY_LOW
+        && now != INFINITY
+        && now.abs_diff(want).saturating_mul(1000) < want);
     let low_enough = prop == MEMORY_LOW && now != INFINITY && now >= want;
 
     if !same && !low_enough {

@@ -27,6 +27,39 @@ pub struct Usage {
 
   /// `io.stat` `rbytes + wbytes` over counted devices, bytes, cumulative.
   pub io_bytes: Option<u64>,
+
+  /// `memory.swap.current`: the cgroup's memory in swap, bytes. The root
+  /// has no such file; there it's swap in use system-wide, from
+  /// `/proc/meminfo`.
+  pub swap: Option<u64>,
+
+  /// `memory.stat pgmajfault`: major faults, cumulative.
+  pub majfault: Option<u64>,
+}
+
+impl Usage {
+  /// Memory footprint: charged memory plus what's in swap, bytes. Paging
+  /// back in moves pages from swap to RAM and leaves it unchanged; only
+  /// new allocations grow it.
+  pub fn footprint(&self) -> Option<u64> {
+    Some(self.memory? + self.swap.unwrap_or(0))
+  }
+
+  /// Memory that can only go to swap, wherever it is now: `anon + shmem`
+  /// plus swap, bytes.
+  pub fn unreclaimable(&self) -> Option<u64> {
+    Some(self.anon_shmem? + self.swap.unwrap_or(0))
+  }
+}
+
+/// Swap in use system-wide, `SwapTotal - SwapFree` from `/proc/meminfo`,
+/// bytes.
+pub fn swap_used() -> Option<u64> {
+  let s = fs::read_to_string("/proc/meminfo").ok()?;
+  let total = parse_meminfo(&s, "SwapTotal:")?;
+  let free = parse_meminfo(&s, "SwapFree:")?;
+
+  Some(total.saturating_sub(free))
 }
 
 /// `usage_usec` from the contents of a `cpu.stat` file.
@@ -150,6 +183,7 @@ pub fn read_usage(dir: &Path, devices: &mut DeviceFilter) -> io::Result<Usage> {
   let memory = read_opt(&dir.join("memory.current"))?;
   let stat = read_opt(&dir.join("memory.stat"))?;
   let io = read_opt(&dir.join("io.stat"))?;
+  let swap = read_opt(&dir.join("memory.swap.current"))?;
 
   if cpu.is_none() && !dir.join("cgroup.procs").exists() {
     return Err(io::Error::new(
@@ -171,6 +205,8 @@ pub fn read_usage(dir: &Path, devices: &mut DeviceFilter) -> io::Result<Usage> {
     memory: memory.and_then(|s| s.trim().parse().ok()),
     anon_shmem: stat.as_deref().and_then(parse_memory_stat),
     io_bytes,
+    swap: swap.and_then(|s| s.trim().parse().ok()),
+    majfault: stat.as_deref().and_then(|s| flat_key(s, "pgmajfault")),
   })
 }
 

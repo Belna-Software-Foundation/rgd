@@ -4,6 +4,6 @@ set -e
 
 if [ "$1" = "configure" ]; then
   systemctl daemon-reload || true
-  # Start rgd in every graphical session (dry-run until the user opts in).
+  # Start rgd in every graphical session.
   systemctl --global enable rgd.service || true
 fi

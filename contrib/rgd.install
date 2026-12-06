@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 post_install() {
   systemctl --global enable rgd.service
-  echo 'rgd starts with your next graphical session, in dry-run.'
+  echo 'rgd starts with your next graphical session.'
   echo 'Log out and back in so the user@.service drop-in takes effect.'
 }
 

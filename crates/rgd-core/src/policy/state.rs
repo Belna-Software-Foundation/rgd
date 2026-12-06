@@ -40,6 +40,9 @@ const HISTORY: usize = 6;
 /// whole extra tick.
 const SLOP: u64 = 250_000_000;
 
+/// Memory limits move in steps of this much, bytes.
+const LIMIT_STEP: u64 = 16 << 20;
+
 /// True when `wait` has passed since `since`, within [`SLOP`].
 fn waited(now: u64, since: u64, wait: u64) -> bool {
   now + SLOP >= since.saturating_add(wait)
@@ -69,6 +72,12 @@ pub struct TargetUsage {
   /// `memory.swap.max - memory.swap.current`, bytes ([`INFINITY`] if
   /// unlimited).
   pub swap_room: u64,
+
+  /// `memory.swap.current`, bytes.
+  pub swap: u64,
+
+  /// `memory.swap.max`, bytes ([`INFINITY`] for `max`).
+  pub swap_max: u64,
 
   /// Per-device (read, write) bytes, cumulative.
   pub io: Vec<(DevNo, u64, u64)>,
@@ -118,6 +127,8 @@ impl TargetUsage {
         .unwrap_or(0),
       anon_shmem: flat_key(&stat, "anon").unwrap_or(0)
         + flat_key(&stat, "shmem").unwrap_or(0),
+      swap: swap_cur,
+      swap_max,
       swap_room: if swap_max == INFINITY {
         INFINITY
       } else {
@@ -236,6 +247,15 @@ pub struct Context {
 
   /// System swap free, bytes.
   pub swap_free: u64,
+
+  /// Act now, per resource: memory headroom is tight. The entry rung needs
+  /// no qualifying time and later rungs half their usual.
+  pub urgent: [bool; 3],
+
+  /// Memory is short (headroom tight, or under twice the reserve): don't
+  /// probe a step down on a memory limit that binds. Released, the unit
+  /// would take what's left and trip headroom again.
+  pub memory_short: bool,
 }
 
 /// What happened to a target this tick.
@@ -445,23 +465,53 @@ impl Engine {
     self.tracked.keys().cloned().collect()
   }
 
+  /// The memory slack for `t`: max(64 MiB, 5% of the unit) by default.
+  /// Sized from the L1 value once there is one, so the limits built on it
+  /// don't move with every tick's reading.
+  fn memory_slack(&self, t: &Tracked) -> u64 {
+    let (slack_mib, slack_share) = self.cfg.slack;
+    let memory = t
+      .basis
+      .memory
+      .or_else(|| t.latest().map(|u| u.memory))
+      .unwrap_or(0);
+
+    (slack_mib << 20).max((memory as f64 * slack_share) as u64)
+  }
+
   /// The memory clamp for `t`: `anon + shmem + slack`, less the swap
   /// headroom.
+  ///
+  /// With rgd's own swap cap in place, the room counts up to the unit's
+  /// limit from before it: the cap moves with the squeeze, so it never
+  /// holds the squeeze back by itself.
   fn memory_floor(&self, t: &Tracked, ctx: &Context) -> u64 {
     let Some(u) = t.latest() else {
       return 0;
     };
-    let (slack_mib, slack_share) = self.cfg.slack;
-    let slack = (slack_mib << 20).max((u.memory as f64 * slack_share) as u64);
-    let headroom = ctx.swap_free.min(u.swap_room);
+    let room = match t.basis.swap_limit {
+      Some(limit) if self.swap_cap(t, ctx) => limit.saturating_sub(u.swap),
+      _ => u.swap_room,
+    };
+    let headroom = ctx.swap_free.min(room);
+    let floor = (u.anon_shmem + self.memory_slack(t)).saturating_sub(headroom);
 
-    (u.anon_shmem + slack).saturating_sub(headroom)
+    // Rounded up to a step, so a clamp that binds doesn't move (and get
+    // re-applied over the bus) with every few pages the unit touches.
+    floor.div_ceil(LIMIT_STEP) * LIMIT_STEP
+  }
+
+  /// Whether `t`'s memory rungs cap swap: not for the focused app.
+  fn swap_cap(&self, t: &Tracked, ctx: &Context) -> bool {
+    !ctx.focused.contains(&t.target.path)
   }
 
   /// The limits `t`'s levels add up to.
   pub fn desired(&self, t: &Tracked, ctx: &Context) -> Desired {
     let lim = Limits {
       memory_floor: self.memory_floor(t, ctx),
+      memory_slack: self.memory_slack(t),
+      swap_cap: self.swap_cap(t, ctx),
       io_weight_works: ctx.io_weight_works,
       freeze_ok: ctx.freeze_ok,
       kill_ok: ctx.kill_ok.contains(&t.target.path),
@@ -531,7 +581,13 @@ impl Engine {
           t.basis.cpu_us_per_s = Some(us * SEC as f64 / span as f64);
         }
       }
-      Resource::Memory => t.basis.memory = t.latest().map(|u| u.memory),
+      Resource::Memory => {
+        let u = t.latest().cloned();
+
+        t.basis.memory = u.as_ref().map(|u| u.memory);
+        t.basis.swap = u.as_ref().map(|u| u.swap);
+        t.basis.swap_limit = u.as_ref().map(|u| u.swap_max);
+      }
       Resource::Io => {
         if let Some((a, b, span)) = t.window(window) {
           t.basis.io = io_rates(a, b, span);
@@ -550,9 +606,12 @@ impl Engine {
     match r {
       Resource::Cpu => l >= 3 && b.nr_throttled > a.nr_throttled,
       Resource::Memory => {
+        // Against the limit rgd wants rather than the cgroup's own
+        // `memory.high`, so a dry-run walks the ladder the same way.
+        let high = self.desired(t, ctx).memory_high.unwrap_or(b.memory_high);
+
         b.events_high > a.events_high
-          || (b.memory_high != INFINITY
-            && b.memory as f64 >= b.memory_high as f64 * 0.95)
+          || (high != INFINITY && b.memory as f64 >= high as f64 * 0.95)
       }
       Resource::Io if l >= 2 => {
         let d = self.desired(t, ctx);
@@ -604,7 +663,11 @@ impl Engine {
     if to == 0 {
       match r {
         Resource::Cpu => t.basis.cpu_us_per_s = None,
-        Resource::Memory => t.basis.memory = None,
+        Resource::Memory => {
+          t.basis.memory = None;
+          t.basis.swap = None;
+          t.basis.swap_limit = None;
+        }
         Resource::Io => t.basis.io.clear(),
       }
     }
@@ -736,6 +799,11 @@ impl Engine {
         let wait = self
           .cfg
           .entry_ns(r, if cur == 0 { entry(r, victim) } else { next });
+        let wait = match (ctx.urgent[i], cur) {
+          (false, _) => wait,
+          (true, 0) => 0,
+          (true, _) => wait / 2,
+        };
 
         if !waited(now, since, wait) {
           continue;
@@ -744,6 +812,7 @@ impl Engine {
         let recent = t.stepped_down_at[i]
           .is_some_and(|s| now - s <= self.cfg.reescalate_window_s * SEC);
         let why = match victim {
+          Victim::Session if ctx.urgent[i] => "headroom tight",
           Victim::Session => "session hot",
           Victim::Focused => "focused app hot",
         };
@@ -867,6 +936,10 @@ impl Engine {
         let Some(calm) = self.calm_since[i] else {
           continue;
         };
+
+        if r == Resource::Memory && ctx.memory_short {
+          continue;
+        }
 
         if waited(now, calm.max(since), q) {
           let to = self.tracked[&path].level[i] - 1;
@@ -1073,6 +1146,32 @@ mod tests {
     assert_eq!(level(&e, &t), [0, 1, 0]);
   }
 
+  /// Urgent: the entry rung on the first qualifying tick, later rungs in
+  /// half the time.
+  #[test]
+  fn urgent_enters_at_once() {
+    let mut e = engine();
+    let t = target("hog");
+    let tick = |s: u64, e: &mut Engine| {
+      let mut c = ctx(s, &t, mem_usage(2000, INFINITY));
+
+      c.session_hot = [false, true, false];
+      c.urgent = [false, true, false];
+      c.culprits[1] = vec![t.clone()];
+      e.tick(&c);
+    };
+
+    tick(0, &mut e);
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+
+    for s in 1..4 {
+      tick(s, &mut e);
+    }
+
+    assert_eq!(level(&e, &t), [0, 2, 0]);
+  }
+
   /// A focused-app CPU victim only gets the weight rungs.
   #[test]
   fn focused_victim_weight_only() {
@@ -1255,7 +1354,7 @@ mod tests {
   }
 
   /// The memory clamp keeps MemoryHigh above anon + shmem + slack without
-  /// swap headroom.
+  /// swap headroom, rounded up to 16 MiB.
   #[test]
   fn clamp_without_swap() {
     let mut e = engine();
@@ -1286,11 +1385,92 @@ mod tests {
     let d = e.desired(tr, &c);
 
     assert_eq!(tr.level[1], 3);
-    assert_eq!(d.memory_high, Some((900 + 64) << 20));
+    assert_eq!(d.memory_high, Some(976 << 20));
     assert!(
       events
         .iter()
         .any(|ev| matches!(ev, Event::Clamp { floor: Some(_), .. }))
     );
+  }
+
+  /// A memory limit that binds isn't probed down while memory is short:
+  /// released, the hog would take what's left. With room, it is.
+  #[test]
+  fn no_memory_probe_while_short() {
+    let t = target("hog");
+    let run = |short: bool| {
+      let mut e = engine();
+
+      for s in 0..30 {
+        let high = if s == 0 { INFINITY } else { 1000 << 20 };
+        let mut c = ctx(s, &t, mem_usage(1000, high));
+
+        if s < 3 {
+          c.session_hot = [false, true, false];
+          c.culprits[1] = vec![t.clone()];
+        }
+
+        c.memory_short = short;
+        e.tick(&c);
+      }
+
+      level(&e, &t)[1]
+    };
+
+    assert_eq!(run(true), 1);
+    assert_eq!(run(false), 0);
+  }
+
+  /// rgd's own swap cap doesn't hold the squeeze back: the clamp counts
+  /// swap room up to the unit's limit from before L1, and the cap grows
+  /// by what the squeeze pushes out. The focused app gets no swap cap.
+  #[test]
+  fn swap_cap_moves_with_the_squeeze() {
+    let mut e = engine();
+    let t = target("hog");
+    let u = TargetUsage {
+      memory: 1000 << 20,
+      memory_high: INFINITY,
+      anon_shmem: 900 << 20,
+      swap: 100 << 20,
+      swap_max: INFINITY,
+      swap_room: INFINITY,
+      ..TargetUsage::default()
+    };
+    let capped = TargetUsage {
+      swap_room: 64 << 20,
+      ..u.clone()
+    };
+    let hot = |s: u64, u: TargetUsage| {
+      let mut c = ctx(s, &t, u);
+
+      c.session_hot = [false, true, false];
+      c.culprits[1] = vec![t.clone()];
+      c.swap_free = 4 << 30;
+      c
+    };
+
+    e.tick(&hot(0, u.clone()));
+
+    for s in 1..25 {
+      e.tick(&hot(s, capped.clone()));
+    }
+
+    let c = hot(25, capped.clone());
+    let tr = e.get(&t.path).unwrap();
+    let d = e.desired(tr, &c);
+
+    assert_eq!(tr.level[1], 3);
+    assert_eq!(d.memory_high, Some(600 << 20));
+    assert_eq!(d.memory_swap_max, Some(576 << 20));
+
+    let mut f = c.clone();
+
+    f.focused.insert(t.path.clone());
+
+    let d = e.desired(tr, &f);
+
+    assert_eq!(d.memory_swap_max, None);
+    assert_eq!(d.memory_high, Some(912 << 20));
   }
 }

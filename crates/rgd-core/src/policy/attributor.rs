@@ -7,10 +7,18 @@
 //!
 //! - CPU: the `usage_usec` delta, as a share of the system-wide delta;
 //! - I/O: the bytes delta, as a share of the system-wide delta;
-//! - memory: growth of `memory.current`, scaled to the window.
+//! - memory: growth of the footprint (`memory.current` plus
+//!   `memory.swap.current`), scaled to the window. Under thrashing the
+//!   hog's new pages go straight to swap and its `memory.current` stops
+//!   growing, while its victims' `memory.current` grows as they page back
+//!   in. The footprint gets both right.
 //!
-//! The memory fallback ranks by resident `anon + shmem` instead, as a share
-//! of the system-wide total.
+//! The memory fallback ranks by `anon + shmem` plus swap instead, as a
+//! share of the system-wide total.
+//!
+//! A leaf whose growth or I/O is mostly paging back in (major faults) is a
+//! victim of the shortage, not its cause, and doesn't qualify. Capping its
+//! I/O would only make it slower to come back.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,9 +26,22 @@ use std::path::{Path, PathBuf};
 use crate::cgroup::Usage;
 use crate::psi::Resource;
 
-/// Samples kept per cgroup: enough to reach back one window at one sample
-/// per second, with room for jitter.
-const HISTORY: usize = 4;
+/// Bytes a major fault is taken to bring in, for memory growth: one page
+/// (swap readahead is usually off for zram, `vm.page-cluster = 0`).
+const FAULT_BYTES_MEMORY: f64 = 4096.0;
+
+/// Bytes a major fault is taken to bring in, for I/O: file faults read
+/// ahead, so more than a page.
+const FAULT_BYTES_IO: f64 = 32768.0;
+
+/// A consumer whose amount is at least this share paging back in is a
+/// victim.
+const REFAULT_SHARE: f64 = 0.5;
+
+/// Samples kept per cgroup: enough to reach back one window at two samples
+/// per second (the walk's pace while headroom presses), with room for
+/// extra walks.
+const HISTORY: usize = 8;
 
 /// Recent usage samples of one cgroup.
 #[derive(Debug, Clone, Default)]
@@ -39,16 +60,20 @@ impl History {
     self.ring.push_back((at, u));
   }
 
-  /// The newest sample, and the newest one at least `window_ns` older
-  /// (with 10% tolerance), with the span between them.
+  /// The newest sample and the oldest one within `window_ns` of it (with
+  /// 10% tolerance), with the span between them. A quarter of a window is
+  /// enough, so a hog that just appeared ranks after half a second when
+  /// the walk runs that often: amounts are scaled to the window either
+  /// way.
   fn span(&self, window_ns: u64) -> Option<(Usage, Usage, u64)> {
-    let min_age = window_ns - window_ns / 10;
+    let max_age = window_ns + window_ns / 10;
+    let min_age = window_ns / 4;
     let &(now, cur) = self.ring.back()?;
 
-    self.ring.iter().rev().skip(1).find_map(|&(at, old)| {
+    self.ring.iter().find_map(|&(at, old)| {
       let span = now.saturating_sub(at);
 
-      (span >= min_age).then_some((old, cur, span))
+      (span <= max_age && span >= min_age).then_some((old, cur, span))
     })
   }
 
@@ -71,6 +96,17 @@ pub struct Consumer {
   /// Share of the system-wide amount, 0–1, where there is one (not for
   /// memory growth).
   pub share: Option<f64>,
+
+  /// How much of `amount` is estimated to be paging back in, from major
+  /// faults over the same span, scaled the same way.
+  pub refault: f64,
+}
+
+impl Consumer {
+  /// Mostly paging back in: a victim, not a culprit.
+  pub fn refaulting(&self) -> bool {
+    self.refault > 0.0 && self.refault >= self.amount * REFAULT_SHARE
+  }
 }
 
 /// Which consumers qualify as culprits.
@@ -156,7 +192,7 @@ impl Attributor {
     let field = |u: &Usage| match r {
       Resource::Cpu => u.cpu_usec,
       Resource::Io => u.io_bytes,
-      Resource::Memory => u.memory,
+      Resource::Memory => u.footprint(),
     };
     let sys_delta = match (field(&sys_old), field(&sys_cur)) {
       (Some(a), Some(b)) => Some(b.saturating_sub(a) as f64),
@@ -168,6 +204,16 @@ impl Attributor {
       .filter_map(|(path, h)| {
         let (old, cur, span) = h.span(self.window_ns)?;
         let (a, b) = (field(&old)?, field(&cur)?);
+        let faults = match (old.majfault, cur.majfault) {
+          (Some(x), Some(y)) => y.saturating_sub(x) as f64,
+          _ => 0.0,
+        };
+        let per_fault = match r {
+          Resource::Memory => FAULT_BYTES_MEMORY,
+          Resource::Io => FAULT_BYTES_IO,
+          Resource::Cpu => 0.0,
+        };
+        let refault = faults * per_fault * self.window_ns as f64 / span as f64;
         let (amount, share) = if r == Resource::Memory {
           let growth = b as f64 - a as f64;
 
@@ -182,6 +228,7 @@ impl Attributor {
           path: path.clone(),
           amount,
           share,
+          refault,
         })
       })
       .collect();
@@ -191,21 +238,51 @@ impl Attributor {
     out
   }
 
-  /// The leaf with the most resident `anon + shmem`, with its share of the
-  /// system-wide total: the memory fallback when nobody is growing.
+  /// The leaf with the most `anon + shmem` plus swap, with its share of
+  /// the system-wide total: the memory fallback when nobody is growing.
   pub fn largest_resident(&self) -> Option<Consumer> {
-    let total = self.system.latest()?.anon_shmem? as f64;
+    let total = self.system.latest()?.unreclaimable()? as f64;
     let (path, amount) = self
       .leaves
       .iter()
-      .filter_map(|(p, h)| Some((p, h.latest()?.anon_shmem? as f64)))
+      .filter_map(|(p, h)| Some((p, h.latest()?.unreclaimable()? as f64)))
       .max_by(|a, b| a.1.total_cmp(&b.1))?;
 
     Some(Consumer {
       path: path.clone(),
       amount,
       share: (total > 0.0).then(|| (amount / total).min(1.0)),
+      refault: 0.0,
     })
+  }
+
+  /// The `n` leaves with the most `anon + shmem` plus swap, largest first,
+  /// with their shares of the system-wide total.
+  pub fn top_resident(&self, n: usize) -> Vec<Consumer> {
+    let Some(total) = self.system.latest().and_then(|u| u.unreclaimable())
+    else {
+      return Vec::new();
+    };
+    let total = total as f64;
+    let mut v: Vec<Consumer> = self
+      .leaves
+      .iter()
+      .filter_map(|(p, h)| {
+        let amount = h.latest()?.unreclaimable()? as f64;
+
+        Some(Consumer {
+          path: p.clone(),
+          amount,
+          share: (total > 0.0).then(|| (amount / total).min(1.0)),
+          refault: 0.0,
+        })
+      })
+      .collect();
+
+    v.sort_by(|a, b| b.amount.total_cmp(&a.amount));
+    v.truncate(n);
+
+    v
   }
 
   /// The latest usage of `path`, if it's a known leaf.
@@ -225,8 +302,11 @@ pub fn qualify(
     .take(c.top_k)
     .enumerate()
     .filter(|(_, x)| match r {
-      Resource::Memory => x.amount >= c.min_growth,
-      _ => x.share.is_some_and(|s| s >= c.min_share),
+      Resource::Memory => x.amount >= c.min_growth && !x.refaulting(),
+      Resource::Io => {
+        x.share.is_some_and(|s| s >= c.min_share) && !x.refaulting()
+      }
+      Resource::Cpu => x.share.is_some_and(|s| s >= c.min_share),
     })
     .map(|(i, x)| Qualified {
       rank: i + 1,
@@ -282,15 +362,23 @@ mod tests {
     at
   }
 
-  /// Nothing ranks until a full window is covered.
+  /// Nothing ranks until a quarter of a window is covered; then amounts
+  /// are scaled to the full window.
   #[test]
-  fn needs_a_window() {
+  fn needs_a_quarter_window() {
     let mut at = Attributor::new(2 * S);
 
     at.update(0, cpu(0), [(PathBuf::from("/a"), cpu(0))]);
-    at.update(S, cpu(10), [(PathBuf::from("/a"), cpu(5))]);
+    at.update(S / 4, cpu(10), [(PathBuf::from("/a"), cpu(5))]);
 
     assert!(at.rank(Resource::Cpu).is_empty());
+
+    at.update(S / 2, cpu(20), [(PathBuf::from("/a"), cpu(10))]);
+
+    let r = at.rank(Resource::Cpu);
+
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].share, Some(0.5));
   }
 
   /// CPU ranks by delta, with shares of the system delta.
@@ -360,6 +448,77 @@ mod tests {
     assert_eq!(r[0].amount, (200 * MIB) as f64);
     assert_eq!(r[1].amount, -((20 * MIB) as f64));
     assert_eq!(qualify(Resource::Memory, &r, &c).len(), 1);
+  }
+
+  /// A leaf whose growth is mostly major faults is paging back in: it
+  /// ranks, but doesn't qualify.
+  #[test]
+  fn refaulting_victims_dont_qualify() {
+    let mut at = Attributor::new(2 * S);
+    let leaf = |mib: u64, faults: u64| Usage {
+      majfault: Some(faults),
+      ..mem(mib * MIB, 0)
+    };
+
+    for i in 0..3u64 {
+      at.update(
+        i * S,
+        mem(0, 1000 * MIB),
+        [
+          (PathBuf::from("/hog"), leaf(i * 100, 0)),
+          (PathBuf::from("/victim"), leaf(i * 80, i * 15_000)),
+        ],
+      );
+    }
+
+    let r = at.rank(Resource::Memory);
+    let c = Criteria {
+      top_k: 2,
+      min_share: 0.25,
+      min_growth: (64 * MIB) as f64,
+    };
+    let q = qualify(Resource::Memory, &r, &c);
+
+    assert_eq!(r.len(), 2);
+    assert!(
+      r.iter()
+        .any(|x| x.path == Path::new("/victim") && x.refaulting())
+    );
+    assert_eq!(q.len(), 1);
+    assert_eq!(q[0].consumer.path, PathBuf::from("/hog"));
+  }
+
+  /// Under thrashing the hog grows only in swap and the victim pages back
+  /// in: the footprint blames the hog, not the victim.
+  #[test]
+  fn footprint_blames_the_swapping_hog() {
+    let mut at = Attributor::new(2 * S);
+
+    for i in 0..3u64 {
+      let hog = Usage {
+        swap: Some(i * 500 * MIB),
+        ..mem(2000 * MIB, 2000 * MIB)
+      };
+      let victim = Usage {
+        swap: Some(300 * MIB - i * 100 * MIB),
+        ..mem(200 * MIB + i * 100 * MIB, 0)
+      };
+
+      at.update(
+        i * S,
+        mem(0, 0),
+        [
+          (PathBuf::from("/hog"), hog),
+          (PathBuf::from("/victim"), victim),
+        ],
+      );
+    }
+
+    let r = at.rank(Resource::Memory);
+
+    assert_eq!(r[0].path, PathBuf::from("/hog"));
+    assert_eq!(r[0].amount, (1000 * MIB) as f64);
+    assert_eq!(r[1].amount, 0.0);
   }
 
   /// The fallback picks the largest resident leaf, with its share.

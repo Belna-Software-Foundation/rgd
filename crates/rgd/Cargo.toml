@@ -41,7 +41,7 @@ extended-description = """\
 A per-user daemon that keeps the desktop responsive under load: it \
 watches whether the session is stalling on CPU, memory or I/O, finds the \
 app using that resource, and throttles it in graduated, reversible steps. \
-Runs dry-run until enabled with RGD_ARGS=--enforce in \
+To only log what it would do, set RGD_ARGS=--dry-run in \
 ~/.config/rgd/rgd.env."""
 maintainer-scripts = "../../contrib/debian/"
 assets = [
