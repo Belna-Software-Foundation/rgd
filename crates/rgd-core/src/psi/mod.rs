@@ -4,9 +4,13 @@
 //! Decisions use deltas of the `total=` counters, never `avg10`, which
 //! smears a one-second spike and takes many seconds to decay.
 
+pub mod hot;
 pub mod parser;
+pub mod sampler;
 
+pub use hot::{HotTracker, SessionStall, Transition};
 pub use parser::{ParseError, Pressure, PressureLine};
+pub use sampler::{PressureFile, PressureSet, SampleError, Stall, StallWindow};
 
 /// The three PSI resources rgd watches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +36,24 @@ impl Resource {
       Resource::Cpu => "cpu.pressure",
       Resource::Memory => "memory.pressure",
       Resource::Io => "io.pressure",
+    }
+  }
+
+  /// Position in [`Resource::ALL`], for per-resource arrays.
+  pub fn index(self) -> usize {
+    match self {
+      Resource::Cpu => 0,
+      Resource::Memory => 1,
+      Resource::Io => 2,
+    }
+  }
+
+  /// Short label for log lines: `cpu`, `mem`, `io`.
+  pub fn label(self) -> &'static str {
+    match self {
+      Resource::Cpu => "cpu",
+      Resource::Memory => "mem",
+      Resource::Io => "io",
     }
   }
 

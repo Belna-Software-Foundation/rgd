@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Core library of rgd, the Responsiveness Guardian Daemon.
 //!
-//! Only the pieces the probe needs exist so far: the PSI parser
-//! and cgroup path discovery.
+//! So far: the PSI parser, sampler and hot/calm tracker, cgroup path
+//! discovery, and the configuration defaults.
 
 pub mod cgroup;
+pub mod config;
 pub mod psi;

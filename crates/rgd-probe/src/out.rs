@@ -39,6 +39,10 @@ pub struct Start {
   /// Configured window length, s.
   pub window_s: u64,
 
+  /// CLOCK_MONOTONIC time every record's `elapsed_s` counts from, ns. Lets
+  /// other tools (the bench, rgd's logs) line their events up with ours.
+  pub t0_mono_ns: u64,
+
   /// Directory holding the data files.
   pub dir: String,
 

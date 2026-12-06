@@ -16,6 +16,8 @@ Usage:
   bench/bench.py check
   bench/bench.py run --arm A
   bench/bench.py summarize bench/results/<dir> [<dir> ...]
+  bench/bench.py run --arm B --with-rgd --ramp-s 0 --memory-ramp-s 0
+  bench/bench.py detect bench/results/<dir> [<dir> ...]
 
 See bench/README.md for the full procedure.
 """
@@ -40,6 +42,10 @@ REPO = Path(__file__).resolve().parent.parent
 
 RESULTS = REPO / "bench" / "results"
 """Where run directories go."""
+
+MEMHOG = REPO / "bench" / "memhog.py"
+"""The incompressible memory hog (stress-ng's patterns compress into zram
+for almost nothing)."""
 
 SCENARIOS = ("idle", "cpu", "io", "memory", "mixed")
 """Every scenario, in run order. Memory-heavy ones go last in each round
@@ -114,10 +120,24 @@ GATE_STALL_PCT = 2.0
 """A gate pass needs the session's `some` stall below this % of the run."""
 
 GATE_P99_FACTOR = 2.0
-"""A gate pass needs the loop's p99 below this multiple of its idle p99."""
+"""A gate pass needs the loop's p99 below this multiple of its idle p99, or
+below the loop's GATE_P99_FLOOR_US, whichever is higher."""
+
+GATE_P99_FLOOR_US = {"wakeup": 1000.0, "fault": 1000.0, "io_read": 10000.0}
+"""Per loop, a p99 that passes regardless of the idle p99, µs. Idle p99s of
+a few µs would otherwise fail runs on noise far below anything
+perceptible."""
 
 GATE_PASS_SHARE = 0.8
 """A ladder is retired when at least this share of runs pass (4 of 5)."""
+
+RGD_HOT = {"cpu": 0.20, "memory": 0.05, "io": 0.10}
+"""rgd's default session hot thresholds (share of a 1 s window), which
+`detect` checks the probe's 1 s windows against."""
+
+DETECT_LIMIT_S = 1.0
+"""`detect` passes a resource when rgd turns hot within this long of the
+probe first seeing the threshold crossed, s."""
 
 KERNEL_KILL = re.compile(
   r"(?:Memory cgroup out of memory|Out of memory): "
@@ -170,7 +190,7 @@ class Config:
   """Memory hog size as a multiple of MemTotal."""
 
   vm_workers: int
-  """stress-ng --vm worker count; the hog size is split between them."""
+  """Memory hog worker count; the hog size is split between them."""
 
   fio_dir: Path
   """Directory for fio's files."""
@@ -186,6 +206,9 @@ class Config:
 
   results: Path
   """Parent directory for this invocation's run directory."""
+
+  rgd: Path | None = None
+  """The rgd binary to run as an observer alongside the arm, if any."""
 
 
 @dataclass
@@ -285,6 +308,10 @@ class Run:
 
   kills: int
   """Kernel OOM plus systemd-oomd kills seen during the run."""
+
+  stale_memhog: bool
+  """The memory hog was stress-ng, whose pages compress into zram for
+  almost nothing, so the run never loaded memory."""
 
   def stall_pct(self, resource: str) -> float:
     """Session `some` stall for `resource` as a % of the probe run."""
@@ -597,6 +624,74 @@ class Hog:
     return self.proc.returncode
 
 
+class RgdObserver:
+  """rgd running read-only in session.slice for the length of an arm, its
+  JSON log going to `rgd.jsonl` in the run directory."""
+
+  def __init__(self, binary: Path, log_path: Path):
+    """Prepare (but don't start) `binary`, logging to `log_path`."""
+    self.binary = binary
+    """The rgd binary."""
+
+    self.log_path = log_path
+    """Where its JSON lines go."""
+
+    self.unit = f"rgd-bench-observer-{os.getpid()}.scope"
+    """Its scope's name."""
+
+    self.proc: subprocess.Popen | None = None
+    """The `systemd-run --scope` process (becomes rgd itself)."""
+
+  def __enter__(self) -> "RgdObserver":
+    """Start rgd and give it time to fill its first window."""
+    argv = [
+      "systemd-run",
+      "--user",
+      "--scope",
+      "--quiet",
+      "--collect",
+      "--slice=session.slice",
+      f"--unit={self.unit}",
+      "--",
+      str(self.binary),
+      "--json",
+    ]
+
+    with open(self.log_path, "wb") as out:
+      self.proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=out,
+        stderr=subprocess.STDOUT,
+      )
+
+    time.sleep(2)
+
+    if self.proc.poll() is not None:
+      raise RuntimeError(f"rgd exited at once; see {self.log_path}")
+
+    log(f"rgd observing, log in {self.log_path}")
+
+    return self
+
+  def __exit__(self, *exc: object) -> None:
+    """Stop rgd."""
+    if self.proc is None:
+      return
+
+    subprocess.run(
+      ["systemctl", "--user", "stop", self.unit],
+      check=False,
+      timeout=30,
+    )
+
+    try:
+      self.proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+      self.proc.kill()
+      self.proc.wait()
+
+
 def hog_specs(scenario: str, cfg: Config, hog_s: int, fio_out: Path):
   """The hogs for `scenario`, each set to stop on its own after `hog_s`."""
   ncpu = os.cpu_count() or 1
@@ -608,16 +703,14 @@ def hog_specs(scenario: str, cfg: Config, hog_s: int, fio_out: Path):
   memory = HogSpec(
     "memory",
     [
-      "stress-ng",
-      "--vm",
-      str(cfg.vm_workers),
-      "--vm-bytes",
+      sys.executable,
+      str(MEMHOG),
+      "--bytes",
       str(vm_bytes),
-      "--vm-keep",
-      "--oomable",
+      "--workers",
+      str(cfg.vm_workers),
       "--timeout",
-      f"{hog_s}s",
-      "--quiet",
+      str(hog_s),
     ],
   )
   io = HogSpec("io", fio_argv(cfg, hog_s, fio_out))
@@ -715,8 +808,11 @@ def journal_kills(since: float) -> dict:
   }
 
 
-def run_one(cfg: Config, run_dir: Path, scenario: str, n: int, seq: int):
-  """Run scenario `scenario` once and write its result files."""
+def run_one(
+  cfg: Config, run_dir: Path, scenario: str, n: int, seq: int
+) -> bool:
+  """Run scenario `scenario` once and write its result files. True when the
+  run was clean: no kills, and no hog exited before the probe."""
   tag = f"{scenario}-{n}"
   fio_out = run_dir / f"{tag}.fio.json"
   ramp = {
@@ -743,11 +839,12 @@ def run_one(cfg: Config, run_dir: Path, scenario: str, n: int, seq: int):
 
     print(f"(probe {cfg.duration_s}s into {out.name} as {probe_unit})")
 
-    return
+    return True
 
   log(f"{tag}: {', '.join(s.name for s in specs) or 'no hog'}")
 
   start = time.time()
+  start_mono_ns = time.monotonic_ns()
   early_exit: list[str] = []
   codes: dict[str, int | None] = {}
 
@@ -773,6 +870,8 @@ def run_one(cfg: Config, run_dir: Path, scenario: str, n: int, seq: int):
     "arm": cfg.arm,
     "start": start,
     "end": time.time(),
+    "start_mono_ns": start_mono_ns,
+    "end_mono_ns": time.monotonic_ns(),
     "hogs": {h.spec.name: h.argv() for h in hogs},
     "hog_exit": codes,
     "hog_exited_early": early_exit,
@@ -781,6 +880,10 @@ def run_one(cfg: Config, run_dir: Path, scenario: str, n: int, seq: int):
 
   (run_dir / f"{tag}.meta.json").write_text(json.dumps(meta, indent=2))
   log(f"{tag}: {one_line(out, meta['kills'])}")
+
+  kills = meta["kills"]
+
+  return not (early_exit or kills["kernel_oom"] or kills["oomd"])
 
 
 def one_line(out: Path, kills: dict) -> str:
@@ -809,7 +912,7 @@ def preflight(cfg: Config) -> list[str]:
   out = []
   needs = set()
 
-  if any(s in ("cpu", "memory", "mixed") for s in cfg.scenarios):
+  if any(s in ("cpu", "mixed") for s in cfg.scenarios):
     needs.add("stress-ng")
 
   if any(s in ("io", "mixed") for s in cfg.scenarios):
@@ -821,6 +924,9 @@ def preflight(cfg: Config) -> list[str]:
 
   if not cfg.probe.is_file():
     out.append(f"{cfg.probe} not found (cargo build --release)")
+
+  if cfg.rgd is not None and not cfg.rgd.is_file():
+    out.append(f"{cfg.rgd} not found (cargo build --release)")
 
   if capture(["journalctl", "-k", "-n", "1", "-q", "--no-pager"]) is None:
     out.append("cannot read the kernel log (join the adm group)")
@@ -877,6 +983,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     fio_jobs=args.fio_jobs,
     dry_run=args.dry_run,
     results=args.results,
+    rgd=args.rgd if args.with_rgd else None,
   )
   problems = [] if cfg.dry_run else preflight(cfg)
   virt = (capture(["systemd-detect-virt"]) or "none").strip()
@@ -912,11 +1019,19 @@ def cmd_run(args: argparse.Namespace) -> int:
   arm_b = cfg.arm == "B" and not cfg.dry_run
   seq = 0
   total = cfg.runs * len(cfg.scenarios)
+  unclean = []
 
-  with ArmBUserProps() if arm_b else nullcontext():
+  observer = (
+    RgdObserver(cfg.rgd, run_dir / "rgd.jsonl")
+    if cfg.rgd is not None and not cfg.dry_run
+    else nullcontext()
+  )
+
+  with ArmBUserProps() if arm_b else nullcontext(), observer:
     for n in range(1, cfg.runs + 1):
       for scenario in cfg.scenarios:
-        run_one(cfg, run_dir, scenario, n, seq)
+        if not run_one(cfg, run_dir, scenario, n, seq):
+          unclean.append(f"{scenario}-{n}")
 
         seq += 1
 
@@ -932,6 +1047,11 @@ def cmd_run(args: argparse.Namespace) -> int:
   if not cfg.dry_run:
     log(f"results in {run_dir}")
     print(summarize([run_dir]))
+
+  if unclean:
+    log(f"NOT CLEAN (a kill or an early hog exit): {', '.join(unclean)}")
+
+    return 3
 
   return 0
 
@@ -961,7 +1081,7 @@ def load_runs(run_dir: Path) -> list[Run]:
   profile = meta["config"].get("profile", "?")
   out = []
 
-  for path in sorted(run_dir.glob("*.jsonl")):
+  for path in sorted(run_dir.glob("*-*.jsonl")):
     scenario, _, n = path.stem.rpartition("-")
     recs = [json.loads(l) for l in path.read_text().splitlines()]
     hist = {
@@ -970,8 +1090,9 @@ def load_runs(run_dir: Path) -> list[Run]:
       if r["t"] == "hist" and r["scope"] == "run"
     }
     psi = next(r for r in recs if r["t"] == "psi" and r["scope"] == "run")
-    meta_path = run_dir / f"{path.stem}.meta.json"
-    kills = json.loads(meta_path.read_text())["kills"]
+    run_meta = json.loads((run_dir / f"{path.stem}.meta.json").read_text())
+    kills = run_meta["kills"]
+    memhog = run_meta["hogs"].get("memory", [])
 
     out.append(
       Run(
@@ -982,6 +1103,7 @@ def load_runs(run_dir: Path) -> list[Run]:
         hist=hist,
         psi=psi,
         kills=len(kills["kernel_oom"]) + len(kills["oomd"]),
+        stale_memhog="stress-ng" in memhog,
       )
     )
 
@@ -1021,8 +1143,8 @@ def gate(runs: list[Run]) -> list[str]:
   """The ladder gate on one arm's runs (meant for arm B)."""
   idle = [r for r in runs if r.scenario == "idle"]
   lines = [
-    "| ladder | scenario | passes | idle p99 | verdict |",
-    "|---|---|---|---|---|",
+    "| ladder | scenario | passes | idle p99 | p99 limit | verdict |",
+    "|---|---|---|---|---|---|",
   ]
 
   for resource, scenario, loop in GATE:
@@ -1030,24 +1152,26 @@ def gate(runs: list[Run]) -> list[str]:
 
     if not idle or len(sr) < 5:
       lines.append(
-        f"| {resource} | {scenario} | – | – | needs idle and ≥5 runs |"
+        f"| {resource} | {scenario} | – | – | – | "
+        "needs idle and ≥5 runs |"
       )
 
       continue
 
     idle_p99 = statistics.median(r.hist[loop]["p99_us"] for r in idle)
+    limit = max(GATE_P99_FACTOR * idle_p99, GATE_P99_FLOOR_US[loop])
     passes = sum(
       1
       for r in sr
       if r.stall_pct(resource) < GATE_STALL_PCT
-      and r.hist[loop]["p99_us"] < GATE_P99_FACTOR * idle_p99
+      and r.hist[loop]["p99_us"] < limit
     )
     need = math.ceil(GATE_PASS_SHARE * len(sr))
     verdict = "retired" if passes >= need else "keep"
 
     lines.append(
       f"| {resource} | {scenario} | {passes}/{len(sr)} (need {need}) | "
-      f"{fmt_us(idle_p99)} µs | {verdict} |"
+      f"{fmt_us_unit(idle_p99)} | {fmt_us_unit(limit)} | {verdict} |"
     )
 
   return lines
@@ -1084,7 +1208,9 @@ def compare(a: list[Run], b: list[Run]) -> list[str]:
 
 def summarize(dirs: list[Path]) -> str:
   """Markdown summary of one or more run directories, grouped by arm."""
-  runs = [r for d in dirs for r in load_runs(d)]
+  loaded = [r for d in dirs for r in load_runs(d)]
+  runs = [r for r in loaded if not r.stale_memhog]
+  stale = len(loaded) - len(runs)
   by_arm = {
     arm: [r for r in runs if r.arm == arm]
     for arm in sorted({r.arm for r in runs})
@@ -1096,6 +1222,14 @@ def summarize(dirs: list[Path]) -> str:
   ]
 
   profiles = sorted({r.profile for r in runs})
+
+  if stale:
+    out += [
+      f"Left out: {stale} run(s) whose memory hog was stress-ng. Its "
+      "pages compress into zram for almost nothing, so memory was never "
+      "loaded.",
+      "",
+    ]
 
   if len(profiles) > 1:
     out += [
@@ -1123,6 +1257,162 @@ def summarize(dirs: list[Path]) -> str:
   return "\n".join(out)
 
 
+def rgd_events(run_dir: Path) -> list[dict]:
+  """rgd's hot/calm events from `rgd.jsonl`, oldest first; empty when rgd
+  didn't run."""
+  path = run_dir / "rgd.jsonl"
+
+  if not path.is_file():
+    return []
+
+  events = []
+
+  for line in path.read_text().splitlines():
+    try:
+      e = json.loads(line)
+    except json.JSONDecodeError:
+      continue
+
+    if e.get("event") == "state":
+      events.append(e)
+
+  return sorted(events, key=lambda e: e["mono_ns"])
+
+
+def probe_windows(path: Path) -> tuple[int, list[tuple[int, dict]]] | None:
+  """The probe's t0 and its 1 s PSI windows as (end, share per resource),
+  with CLOCK_MONOTONIC ns times. `None` for probes without `t0_mono_ns`."""
+  recs = [json.loads(l) for l in path.read_text().splitlines()]
+  start = next((r for r in recs if r["t"] == "start"), {})
+  t0 = start.get("t0_mono_ns")
+
+  if t0 is None:
+    return None
+
+  windows = [
+    (
+      t0 + int(r["elapsed_s"] * 1e9),
+      {
+        res: r[f"{res}_some_us"] / (r["span_s"] * 1e6)
+        for res in RGD_HOT
+      },
+    )
+    for r in recs
+    if r["t"] == "psi" and r["scope"] == "window"
+  ]
+
+  return t0, windows
+
+
+def detect_run(
+  meta: dict, probe: tuple[int, list], events: list[dict]
+) -> list[list[str]]:
+  """Detection rows for one run: per resource the probe saw cross or rgd
+  turned hot, when each happened (s after the hogs started) and a
+  verdict."""
+  start, end = meta["start_mono_ns"], meta["end_mono_ns"]
+  t0, windows = probe
+  rows = []
+
+  def rel(m: int | None) -> str:
+    """`m` as seconds after the run start, or a dash."""
+    return "–" if m is None else f"{(m - start) / 1e9:.1f}"
+
+  for res, threshold in RGD_HOT.items():
+    mine = [e for e in events if e["resource"] == res]
+    before = [e for e in mine if e["mono_ns"] < start]
+    hot_at_start = bool(before) and before[-1]["state"] == "hot"
+    hots = [
+      e["mono_ns"]
+      for e in mine
+      if e["state"] == "hot" and start <= e["mono_ns"] <= end
+    ]
+    first_hot = hots[0] if hots else None
+    crossing = next(
+      (at for at, share in windows if share[res] >= threshold),
+      None,
+    )
+
+    if first_hot is None and crossing is None:
+      continue
+
+    lag = "–"
+
+    if crossing is not None and first_hot is not None:
+      delta = (first_hot - crossing) / 1e9
+      lag = f"{delta:+.1f}"
+      verdict = "ok" if delta <= DETECT_LIMIT_S else "late"
+    elif crossing is not None:
+      verdict = "already hot" if hot_at_start else "missed"
+    elif first_hot < t0:
+      verdict = "hot before probe"
+    else:
+      verdict = "no crossing seen"
+
+    rows.append(
+      [
+        res,
+        "yes" if hot_at_start else "no",
+        rel(crossing),
+        rel(first_hot),
+        lag,
+        verdict,
+      ]
+    )
+
+  return rows
+
+
+def detect(dirs: list[Path]) -> str:
+  """Markdown report of rgd's detection against the probe's samples."""
+  out = [
+    "Times are s after the hogs started. Crossed: end of the probe's "
+    "first 1 s window at or over rgd's threshold "
+    f"({', '.join(f'{r} {t:.0%}' for r, t in RGD_HOT.items())}). "
+    f"ok: rgd hot within {DETECT_LIMIT_S:.0f} s of that.",
+    "",
+    "| run | resource | hot at start | crossed | rgd hot | lag | verdict |",
+    "|---|---|---|---|---|---|---|",
+  ]
+  verdicts: dict[str, int] = {}
+
+  for d in dirs:
+    events = rgd_events(d)
+
+    if not events and not (d / "rgd.jsonl").is_file():
+      out.append(f"| {d.name} | – | – | – | – | – | no rgd.jsonl |")
+
+      continue
+
+    for meta_path in sorted(d.glob("*-*.meta.json")):
+      meta = json.loads(meta_path.read_text())
+      tag = meta_path.name.removesuffix(".meta.json")
+      probe = probe_windows(d / f"{tag}.jsonl")
+
+      if "start_mono_ns" not in meta or probe is None:
+        continue
+
+      for row in detect_run(meta, probe, events):
+        verdicts[row[-1]] = verdicts.get(row[-1], 0) + 1
+
+        out.append(f"| {d.name}/{tag} | " + " | ".join(row) + " |")
+
+  out += [
+    "",
+    "Verdicts: "
+    + (", ".join(f"{v} {n}" for v, n in sorted(verdicts.items())) or "none"),
+  ]
+
+  return "\n".join(out)
+
+
+def cmd_detect(args: argparse.Namespace) -> int:
+  """`detect`: print the detection report for the given run dirs."""
+  print(detect(args.dirs))
+
+  return 0
+
+
 def cmd_summarize(args: argparse.Namespace) -> int:
   """`summarize`: print the Markdown summary of the given run dirs."""
   print(summarize(args.dirs))
@@ -1137,11 +1427,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
   check = sub.add_parser("check", help="show the arm state")
   run = sub.add_parser("run", help="run the scenarios for one arm")
   summ = sub.add_parser("summarize", help="summarize run directories")
+  det = sub.add_parser(
+    "detect",
+    help="check rgd's hot detection against the probe (runs made with "
+    "--with-rgd)",
+  )
   home = Path.home()
 
   check.set_defaults(func=cmd_check)
   run.set_defaults(func=cmd_run)
   summ.set_defaults(func=cmd_summarize)
+  det.set_defaults(func=cmd_detect)
   run.add_argument("--arm", choices=("A", "B"), required=True)
   run.add_argument("--runs", type=int, default=5)
   run.add_argument(
@@ -1180,9 +1476,20 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
   )
   run.add_argument("--fio-size", default="2G")
   run.add_argument("--fio-jobs", type=int, default=4)
+  run.add_argument(
+    "--with-rgd",
+    action="store_true",
+    help="run rgd as a read-only observer and log its state changes",
+  )
+  run.add_argument(
+    "--rgd",
+    type=Path,
+    default=REPO / "target" / "release" / "rgd",
+  )
   run.add_argument("--dry-run", action="store_true")
   run.add_argument("--results", type=Path, default=RESULTS)
   summ.add_argument("dirs", type=Path, nargs="+")
+  det.add_argument("dirs", type=Path, nargs="+")
 
   args = p.parse_args(argv)
 

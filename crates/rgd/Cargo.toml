@@ -9,8 +9,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+rgd-core.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+# `resource` adds getrlimit, for the RLIMIT_MEMLOCK check before mlockall.
+nix = { workspace = true, features = ["resource"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

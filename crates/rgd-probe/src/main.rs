@@ -245,12 +245,14 @@ fn run(a: RunArgs) -> Result<()> {
     eprintln!("rgd-probe: warning: {w}");
   }
 
+  let t0 = mono_ns();
   let start = Start {
     version: env!("CARGO_PKG_VERSION"),
     cgroup: own.display().to_string(),
     psi_cgroup: psi_cg.display().to_string(),
     duration_s: a.duration_s,
     window_s: a.window_s,
+    t0_mono_ns: t0,
     dir: dir.display().to_string(),
     loops: a.loops.iter().map(|l| l.name()).collect(),
     warnings,
@@ -260,7 +262,6 @@ fn run(a: RunArgs) -> Result<()> {
 
   let stop = Arc::new(AtomicBool::new(false));
   let (tx, rx) = channel();
-  let t0 = mono_ns();
   let window = a.window_s * SEC;
   let rec = |name| Recorder::new(name, t0, window, tx.clone());
   let mut workers: Vec<Worker> = Vec::new();
