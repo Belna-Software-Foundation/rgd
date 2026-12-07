@@ -1,8 +1,9 @@
 # rgd bench harness
 
-A/B measurement of how well the session stays responsive under load, with
-no rgd code in either arm. The output feeds the gate: any ladder whose
-resource the static baseline already handles is retired.
+A/B measurement of how well the session stays responsive under load.
+Arms A and B run no rgd code; their output feeds the gate, which retires
+any ladder whose resource the static baseline already handles. Arm C
+runs the installed rgd, acting, against the same scenarios.
 
 ## Scenarios
 
@@ -63,7 +64,15 @@ wide to call, rerun just that scenario with `--thorough --scenarios …`.
   `bench.py` applies the user parts as runtime properties for the length
   of the run and removes them afterwards.
 
-`bench/bench.py check` shows which arm the machine is ready for.
+- **C, rgd.** Arm B's root parts, with the installed `rgd.service`
+  running and acting (not `--dry-run`). rgd applies the baseline itself,
+  so `bench.py` applies nothing. Each run saves rgd's journal for its
+  span as `<scenario>-<n>.rgd.log`, and `meta.json` records the rgd
+  version.
+
+`bench/bench.py check` shows which arm the machine is ready for. rgd
+must be stopped for arms A and B (`systemctl --user stop rgd`), or it
+would act during them.
 `bench.py run` refuses to start in the wrong state.
 
 ## Guide: both arms on your own machine
@@ -137,10 +146,26 @@ bench/bench.py check               # must say "arm A: ready"
 bench/bench.py run --arm A         # or --runs 3: the gate only uses arm B
 ```
 
+### Arm C (rgd)
+
+Needs arm B's root parts (the rgd package installs the same drop-ins)
+and rgd installed as a user service.
+
+```sh
+# reboot, then the "before each arm" steps
+bench/bench.py check               # must say "arm C: ready"
+bench/bench.py run --arm C --scenarios idle,memory
+```
+
+For B against C, run arm B the same way just before, with
+`systemctl --user stop rgd` first and
+`systemctl --user start rgd` after, so both arms see the same machine.
+
 ### Results
 
 ```sh
 bench/bench.py summarize bench/results/*-armA bench/results/*-armB
+bench/bench.py summarize bench/results/<B dir> bench/results/<C dir>
 ```
 
 Bring back the output plus any `WARNING` lines from the runs. Keep
@@ -181,7 +206,7 @@ ramp make them a different measurement.
 
 ## Output
 
-`bench/results/<UTC time>-arm<A|B>/` (gitignored) holds:
+`bench/results/<UTC time>-arm<A|B|C>/` (gitignored) holds:
 
 - `meta.json`: configuration and profile, arm state, git revision,
   kernel, CPUs, RAM
@@ -189,6 +214,7 @@ ramp make them a different measurement.
 - `<scenario>-<n>.jsonl`: the probe's records
 - `<scenario>-<n>.meta.json`: hog commands, exit codes, kills
 - `<scenario>-<n>.<hog>.log`, `<scenario>-<n>.fio.json`: hog output
+- `<scenario>-<n>.rgd.log` (arm C): rgd's journal for the run
 
 Hogs are stopped with SIGTERM when the probe finishes, so their exit codes
 are usually non-zero, and fio's JSON is preceded by
@@ -197,4 +223,5 @@ are usually non-zero, and fio's JSON is preceded by
 `summarize` prints Markdown tables: median (min–max) per scenario of the
 probe p99/p99.9 per loop, session `some` stall as % of the run per
 resource, major faults and kills; the A → B medians; and the gate verdict
-per ladder. It warns when the runs mix profiles.
+per ladder. With arm C, it also shows the B → C medians (or A → C
+without B). It warns when the runs mix profiles.

@@ -151,7 +151,7 @@ class Config:
   """Settings for one `run` invocation."""
 
   arm: str
-  """`A` or `B`."""
+  """`A`, `B` or `C`."""
 
   profile: str
   """`quick` or `thorough` (see PROFILES)."""
@@ -245,10 +245,11 @@ class ArmState:
   """`set-property --runtime` drop-ins on the arm B slices."""
 
   def problems(self, arm: str) -> list[str]:
-    """Why the machine doesn't match `arm`; empty when it does."""
+    """Why the machine doesn't match `arm`; empty when it does. Arm C
+    shares arm B's root parts; its runtime drop-ins are rgd's baseline."""
     out = []
 
-    if self.runtime_dropins:
+    if self.runtime_dropins and arm != "C":
       out.append(
         "runtime drop-ins already exist (remove them first): "
         + ", ".join(self.runtime_dropins)
@@ -266,7 +267,7 @@ class ArmState:
       if self.user_slice_low:
         out.append(f"user.slice memory.low is {self.user_slice_low}")
 
-    if arm == "B":
+    if arm in ("B", "C"):
       out += [f"{d} is missing" for d, on in self.dropins.items() if not on]
 
       if not self.iocost_enabled:
@@ -289,7 +290,7 @@ class Run:
   """One finished run, loaded back from its result files."""
 
   arm: str
-  """`A` or `B`."""
+  """`A`, `B` or `C`."""
 
   profile: str
   """Bench profile the run used (`?` for runs that predate profiles)."""
@@ -457,6 +458,46 @@ def runtime_dropins() -> list[str]:
       out += [str(p) for p in sorted(d.iterdir())]
 
   return out
+
+
+def rgd_main_pid() -> int:
+  """The running rgd service's main PID, 0 when it isn't running."""
+  out = capture(["systemctl", "--user", "show", "rgd", "-p", "MainPID"])
+  pid = (out or "MainPID=0").strip().partition("=")[2]
+
+  return int(pid) if pid.isdigit() else 0
+
+
+def rgd_problems(arm: str) -> list[str]:
+  """Why the rgd user service doesn't match `arm`: arm C needs it running
+  and acting; arms A and B need it stopped, or it would act during them."""
+  pid = rgd_main_pid()
+
+  if arm != "C":
+    return ["rgd.service is running (systemctl --user stop rgd)"] if pid else []
+
+  if not pid:
+    return ["rgd.service is not running (systemctl --user start rgd)"]
+
+  argv = (read(Path(f"/proc/{pid}/cmdline")) or "").split("\0")
+
+  if "--dry-run" in argv:
+    return [
+      "rgd is in dry-run (clear RGD_ARGS in ~/.config/rgd/rgd.env, then "
+      "systemctl --user restart rgd)"
+    ]
+
+  return []
+
+
+def rgd_version() -> str | None:
+  """`rgd --version` of the running service's binary."""
+  pid = rgd_main_pid()
+  exe = Path(f"/proc/{pid}/exe") if pid else None
+  path = str(exe.resolve()) if exe and exe.exists() else "rgd"
+  out = capture([path, "--version"])
+
+  return out.strip() if out else None
 
 
 def arm_state() -> ArmState:
@@ -880,11 +921,36 @@ def run_one(
   }
 
   (run_dir / f"{tag}.meta.json").write_text(json.dumps(meta, indent=2))
+
+  if cfg.arm == "C":
+    save_rgd_log(run_dir / f"{tag}.rgd.log", meta["start"], meta["end"])
+
   log(f"{tag}: {one_line(out, meta['kills'])}")
 
   kills = meta["kills"]
 
   return not (early_exit or kills["kernel_oom"] or kills["oomd"])
+
+
+def save_rgd_log(path: Path, start: float, end: float) -> None:
+  """Save the rgd service's journal between `start` and `end` (unix s)."""
+  text = capture(
+    [
+      "journalctl",
+      "--user",
+      "-u",
+      "rgd",
+      "--since",
+      f"@{int(start)}",
+      "--until",
+      f"@{int(end) + 1}",
+      "--no-pager",
+      "-o",
+      "short-monotonic",
+    ]
+  )
+
+  path.write_text(text or "(no journal output)\n")
 
 
 def one_line(out: Path, kills: dict) -> str:
@@ -932,7 +998,14 @@ def preflight(cfg: Config) -> list[str]:
   if capture(["journalctl", "-k", "-n", "1", "-q", "--no-pager"]) is None:
     out.append("cannot read the kernel log (join the adm group)")
 
+  if cfg.arm == "C" and cfg.rgd is not None:
+    out.append(
+      "--with-rgd would start a second rgd; arm C measures the running "
+      "service"
+    )
+
   out += arm_state().problems(cfg.arm)
+  out += rgd_problems(cfg.arm)
 
   return out
 
@@ -954,8 +1027,8 @@ def cmd_check(_args: argparse.Namespace) -> int:
 
   print(json.dumps(asdict(state), indent=2))
 
-  for arm in ("A", "B"):
-    problems = state.problems(arm)
+  for arm in ("A", "B", "C"):
+    problems = state.problems(arm) + rgd_problems(arm)
     status = "ready" if not problems else "; ".join(problems)
 
     print(f"arm {arm}: {status}")
@@ -1064,6 +1137,7 @@ def write_run_meta(cfg: Config, run_dir: Path, virt: str) -> None:
     "config": {k: str(v) for k, v in asdict(cfg).items()},
     "arm_state": asdict(arm_state()),
     "git": git_rev(),
+    "rgd": rgd_version() if cfg.arm == "C" else None,
     "kernel": read(Path("/proc/sys/kernel/osrelease")),
     "virt": virt,
     "mem_total": mem_total(),
@@ -1179,7 +1253,7 @@ def gate(runs: list[Run]) -> list[str]:
 
 
 def compare(a: list[Run], b: list[Run]) -> list[str]:
-  """Median of each key metric, arm A → arm B, per scenario."""
+  """Median of each key metric, from arm `a` to arm `b`, per scenario."""
   keys = LATENCY_COLUMNS[0::2] + STALL_COLUMNS[:3]
   header = ["scenario"] + [c[0] for c in keys]
   lines = [
@@ -1247,9 +1321,15 @@ def summarize(dirs: list[Path]) -> str:
     out += [f"#### Arm {arm}: session stall, faults, kills", ""]
     out += table(ar, STALL_COLUMNS) + [""]
 
-  if "A" in by_arm and "B" in by_arm:
-    out += ["#### Arm A → arm B (medians)", ""]
-    out += compare(by_arm["A"], by_arm["B"]) + [""]
+  pairs = [("A", "B"), ("B", "C")]
+
+  if "B" not in by_arm:
+    pairs.append(("A", "C"))
+
+  for x, y in pairs:
+    if x in by_arm and y in by_arm:
+      out += [f"#### Arm {x} → arm {y} (medians)", ""]
+      out += compare(by_arm[x], by_arm[y]) + [""]
 
   if "B" in by_arm:
     out += ["#### Gate (arm B)", ""]
@@ -1467,7 +1547,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
   run.set_defaults(func=cmd_run)
   summ.set_defaults(func=cmd_summarize)
   det.set_defaults(func=cmd_detect)
-  run.add_argument("--arm", choices=("A", "B"), required=True)
+  run.add_argument("--arm", choices=("A", "B", "C"), required=True)
   run.add_argument("--runs", type=int, default=5)
   run.add_argument(
     "--thorough",
