@@ -4,7 +4,7 @@ resolver = "3"
 members = ["crates/rgd-core", "crates/rgd", "crates/rgctl", "crates/rgd-probe"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.0-rc1"
 edition = "2024"
 rust-version = "1.100"
 license = "GPL-3.0-or-later"

@@ -30,8 +30,7 @@ workspace = true
 # workspace's.
 [package.metadata.deb]
 name = "rgd"
-# Debian wants "Name <address>" here: add an address before publishing.
-maintainer = "Brandon Belna"
+maintainer = "Brandon Belna <bbelna@proton.me>"
 copyright = "2026, Brandon Belna"
 license-file = ["../../COPYING", "0"]
 section = "admin"

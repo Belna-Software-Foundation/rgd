@@ -45,7 +45,7 @@ basis_window_s = 3
 [ladder.cpu]
 entry_s = [1, 3, 2, 10, 120, 300]   # L1 … L6
 # The absolute CPU rungs (L3+) were retired by the bench gate on the main
-# target: they stay dry-run even under --enforce unless this is true.
+# target: they stay dry-run even while rgd acts, unless this is true.
 enforce_quota = false
 
 [ladder.memory]

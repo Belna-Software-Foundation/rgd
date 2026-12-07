@@ -23,7 +23,10 @@ Options (`./install.sh --help` lists them all):
 - `--uninstall` stops and removes rgd.
 
 To install as a package instead, build it with `cargo deb -p rgd` or
-`contrib/PKGBUILD`. Packages always include the drop-ins.
+`contrib/PKGBUILD`. Packages always include the drop-ins. Use one or the
+other: run `./install.sh --uninstall` before switching to the package, or
+the script's unit in `~/.config/systemd/user` keeps running the old
+binary.
 
 ## Configure
 

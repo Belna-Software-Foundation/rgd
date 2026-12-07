@@ -243,8 +243,8 @@ pub struct CpuLadder {
   pub entry_s: [u64; 6],
 
   /// Apply the absolute CPU rungs (L3 and up). The bench gate retired
-  /// them on the main target, so by default they stay dry-run even under
-  /// `--enforce`.
+  /// them on the main target, so by default they stay dry-run even while
+  /// rgd acts.
   pub enforce_quota: bool,
 }
 

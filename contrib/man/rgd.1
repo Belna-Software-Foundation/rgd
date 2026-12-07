@@ -1,5 +1,5 @@
 .\" SPDX-License-Identifier: GPL-3.0-or-later
-.TH RGD 1 "2026-12-06" "rgd 1.0.0" "User Commands"
+.TH RGD 1 "2026-12-07" "rgd 1.0.0-rc1" "User Commands"
 .SH NAME
 rgd \- the Responsiveness Guardian Daemon
 .SH SYNOPSIS
@@ -21,6 +21,18 @@ graduated, reversible steps through the user's systemd manager: weights
 first, then absolute limits
 .RI ( MemoryHigh ", " IO*BandwidthMax ),
 optionally freezing.
+.PP
+Memory is handled before RAM runs out, not after: memory also counts as
+under pressure while
+.I MemAvailable
+is below a reserve (10% of RAM) or falling fast enough to run out within
+a few seconds. The app filling it is held at its current size at once:
+.I MemoryHigh
+stops its growth in RAM, and
+.I MemorySwapMax
+stops it in swap, which matters with zram, whose memory isn't charged to
+the app. An app that is only paging its own memory back in is a victim,
+not a culprit, and is left alone. rgd never kills for memory.
 .PP
 It runs unprivileged as a systemd user service in
 .IR session.slice .

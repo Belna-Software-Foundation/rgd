@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Maintainer: Brandon Belna
+# Maintainer: Brandon Belna <bbelna@proton.me>
 pkgname=rgd-git
-pkgver=1.0.0
+pkgver=1.0.0rc1
 pkgrel=1
-pkgdesc='Responsiveness Guardian Daemon: keeps the desktop responsive under load'
+pkgdesc='Responsiveness Guardian Daemon: keeps desktop responsive under load'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Belna-Software-Foundation/rgd'
 license=('GPL-3.0-or-later')
@@ -17,7 +17,7 @@ sha256sums=('SKIP')
 
 pkgver() {
   cd rgd
-  printf '1.0.0.r%s.%s' "$(git rev-list --count HEAD)" \
+  printf '1.0.0rc1.r%s.%s' "$(git rev-list --count HEAD)" \
     "$(git rev-parse --short HEAD)"
 }
 

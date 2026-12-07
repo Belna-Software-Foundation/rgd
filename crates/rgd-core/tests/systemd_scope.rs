@@ -13,6 +13,7 @@ use std::time::Duration;
 use rgd_core::cgroup::control;
 use rgd_core::enforce::props::{
   CPU_QUOTA, CPU_WEIGHT, CPU_WEIGHT_IDLE, INFINITY, IO_READ_BW, MEMORY_HIGH,
+  MEMORY_SWAP_MAX, write_cgroupfs,
 };
 use rgd_core::enforce::{PropValue, Systemd};
 
@@ -76,7 +77,8 @@ fn read(path: &Path, file: &str) -> String {
   control::read(path, file).unwrap()
 }
 
-/// Every scalar encoding, freeze and thaw, and the device list encoding.
+/// Every scalar encoding (and the cgroupfs path for the swap cap), freeze
+/// and thaw, and the device list encoding.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "needs a user session"]
 async fn encodings() {
@@ -138,6 +140,28 @@ async fn encodings() {
     .unwrap();
 
   assert_eq!(read(&path, "memory.high"), "max");
+
+  // MemorySwapMax: bytes, infinity is max; unset reads back as infinity.
+  assert_eq!(
+    sd.get(&s.name, MEMORY_SWAP_MAX).await.unwrap(),
+    PropValue::U64(INFINITY)
+  );
+
+  sd.set(&s.name, &[set(MEMORY_SWAP_MAX, PropValue::U64(100 << 20))])
+    .await
+    .unwrap();
+
+  assert_eq!(read(&path, "memory.swap.max"), (100u64 << 20).to_string());
+
+  write_cgroupfs(&path, MEMORY_SWAP_MAX, &PropValue::U64(64 << 20)).unwrap();
+
+  assert_eq!(read(&path, "memory.swap.max"), (64u64 << 20).to_string());
+
+  sd.set(&s.name, &[set(MEMORY_SWAP_MAX, PropValue::U64(INFINITY))])
+    .await
+    .unwrap();
+
+  assert_eq!(read(&path, "memory.swap.max"), "max");
 
   // Freeze and thaw.
   sd.freeze(&s.name).await.unwrap();
