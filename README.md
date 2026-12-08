@@ -16,7 +16,8 @@ rgctl status                  # what it changed and tracks
 Options (`./install.sh --help` lists them all):
 
 - `--with-dropins` also installs the root drop-ins that let
-  `session.slice` keep its memory floor. Recommended.
+  `session.slice` keep its memory floor, and one that caps core dumps at
+  1G so dumping a large crashed app can't stall the desktop. Recommended.
 - `--dry-run` starts rgd so it only logs what it would do. You can switch
   to this later by putting `RGD_ARGS=--dry-run` in
   `~/.config/rgd/rgd.env` and restarting the service.

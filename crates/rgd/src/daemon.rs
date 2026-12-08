@@ -342,6 +342,7 @@ impl Daemon {
     let (io_weight_works, io_desc) = io_weights(&root);
 
     startup::report_ancestors(&root, &manager);
+    startup::report_coredump(ram);
 
     info!("I/O weights: {io_desc}");
 

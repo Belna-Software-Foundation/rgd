@@ -3,6 +3,7 @@
 
 pub mod attributor;
 pub mod baseline;
+pub mod coredump;
 pub mod ladder;
 pub mod oomd;
 pub mod state;

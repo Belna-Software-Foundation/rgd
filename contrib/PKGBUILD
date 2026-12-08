@@ -40,6 +40,8 @@ package() {
     install -Dm644 "contrib/systemd/system/$d/50-rgd.conf" \
       -t "$pkgdir/usr/lib/systemd/system/$d"
   done
+  install -Dm644 contrib/systemd/coredump.conf.d/50-rgd.conf \
+    -t "$pkgdir/usr/lib/systemd/coredump.conf.d"
   install -Dm644 contrib/systemd/system/rgd-iocost.service \
     -t "$pkgdir/usr/lib/systemd/system"
   install -Dm644 contrib/shell/rgd.{bash,zsh,fish} \

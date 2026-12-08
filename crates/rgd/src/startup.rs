@@ -14,6 +14,7 @@ use rgd_core::enforce::{Done, Enforcer, Systemd};
 use rgd_core::policy::baseline::{
   Coexistence, Item, ancestor_memory_low, plan, props_for,
 };
+use rgd_core::policy::coredump;
 use rgd_core::protect::bus::{SESSION_NAMES, owner_pid};
 use rgd_core::protect::wayland;
 use tracing::{info, warn};
@@ -143,6 +144,46 @@ pub fn report_ancestors(root: &Path, manager: &Path) {
        nothing until the rgd drop-ins are installed",
       missing.join(", ")
     );
+  }
+}
+
+/// `bytes` for the report: `1GiB`, `767MiB`, or `unlimited`.
+fn dump_size(bytes: u64) -> String {
+  if bytes == u64::MAX {
+    "unlimited".to_owned()
+  } else if bytes >= 1 << 30 {
+    format!("{}GiB", bytes >> 30)
+  } else {
+    format!("{}MiB", bytes >> 20)
+  }
+}
+
+/// Report whether core dumps are capped. systemd-coredump runs in
+/// `system.slice`, out of rgd's reach, so a cap in `coredump.conf` is the
+/// only protection against a large dump.
+pub fn report_coredump(ram: u64) {
+  let pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+    .unwrap_or_default();
+
+  if !coredump::handled_by_systemd(&pattern) {
+    return;
+  }
+
+  let max = coredump::configured(Path::new("/")).max_bytes();
+
+  if coredump::too_large(max, ram) {
+    warn!(
+      event = "coredump_uncapped",
+      max_bytes = max,
+      "core dumps are written up to {}: dumping a large crashed app can \
+       stall the session for minutes, from system.slice where rgd cannot \
+       act. Install the rgd coredump.conf.d drop-in to cap them",
+      dump_size(max)
+    );
+  } else if max == 0 {
+    info!("core dumps are not written");
+  } else {
+    info!("core dumps are capped at {}", dump_size(max));
   }
 }
 

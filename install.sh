@@ -10,6 +10,7 @@
 #                                rgd would do
 #   ./install.sh --with-dropins  also install the root drop-ins that give
 #                                session.slice a memory floor (re-login)
+#                                and cap the size of core dumps
 #   ./install.sh --uninstall     stop rgd (which restores everything it
 #                                changed) and remove it
 #
@@ -39,7 +40,7 @@ step() {
 
 # Print the usage block at the top of this file.
 usage() {
-  sed -n '4,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '4,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -100,13 +101,15 @@ sed "s|/usr/bin/rgd|$bin_dir/rgd|" \
   "$repo/contrib/systemd/user/rgd.service" >"$unit_dir/rgd.service"
 
 if [[ $dropins -eq 1 ]]; then
-  step "installing the root drop-ins to /etc/systemd/system"
+  step "installing the root drop-ins to /etc/systemd"
 
   for d in user.slice.d user-.slice.d user@.service.d; do
     sudo install -Dm644 "$repo/contrib/systemd/system/$d/50-rgd.conf" \
       -t "/etc/systemd/system/$d"
   done
 
+  sudo install -Dm644 "$repo/contrib/systemd/coredump.conf.d/50-rgd.conf" \
+    -t /etc/systemd/coredump.conf.d
   sudo systemctl daemon-reload
 
   echo "    log out and back in for the user@.service drop-in to apply"
