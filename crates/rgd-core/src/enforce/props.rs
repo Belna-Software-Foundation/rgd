@@ -208,6 +208,32 @@ pub fn write_cgroupfs(
   }
 }
 
+/// After systemd put `prop` back to `value` on the unit at `path`: where
+/// that value is "unset", write the kernel's default as well.
+///
+/// systemd only writes a controller's files for a unit while something in
+/// the unit's slice still asks for that controller. Unset the last such
+/// property and it stops managing the files, leaving them as they were:
+/// `cpu.idle` at 1, `cpu.weight` at 20, `cpu.max` or `io.max` at rgd's
+/// limit, for the rest of the unit's life. Best effort: the files are
+/// gone when systemd has switched the controller off, and that is fine.
+pub fn settle_unset(path: &Path, prop: &str, value: &PropValue) {
+  match value {
+    PropValue::U64(v) if *v == INFINITY && prop != MEMORY_LOW => {
+      let _ = write_cgroupfs(path, prop, value);
+    }
+    PropValue::Devices(list) if list.is_empty() && is_device_list(prop) => {
+      let key = if prop == IO_READ_BW { "rbps" } else { "wbps" };
+      let now = control::read(path, "io.max").unwrap_or_default();
+
+      for dev in now.lines().filter_map(|l| l.split_whitespace().next()) {
+        let _ = control::write(path, "io.max", &format!("{dev} {key}=max"));
+      }
+    }
+    _ => {}
+  }
+}
+
 /// Put cgroupfs file `file` back to `orig`, its raw original contents.
 ///
 /// `io.max` is per device: every device with a line now gets its original

@@ -7,6 +7,8 @@
 //! - Memory: L1 ◆ high = current, L2 high 80%, L3 high 60%, L4 freeze.
 //!   Swap is capped alongside, so the footprint (RAM plus swap) can't
 //!   grow: pages pushed to zram still take RAM, uncharged to the cgroup.
+//!   The focused target's cap leaves it what the system could spare at
+//!   L1, and no more.
 //! - I/O: L1 weight 20, L2 ◆ bandwidth 50% of basis, L3 bandwidth 25%;
 //!   never below 1 MiB/s, and no cap where the basis is under 1 MiB/s.
 //!
@@ -79,10 +81,17 @@ pub struct Basis {
   /// CPU: mean usage, µs of CPU per second (1 CPU = 1 000 000).
   pub cpu_us_per_s: Option<f64>,
 
-  /// Memory: `memory.current` at L1, bytes.
+  /// Memory: `memory.current` when the budget was last set, bytes: at
+  /// L1, and again at every top-up or cut.
   pub memory: Option<u64>,
 
-  /// Memory: `memory.swap.current` at L1, bytes.
+  /// Memory: the budget, bytes. The unit may grow this far above
+  /// `memory` before its L1 limit binds: its share of what the system
+  /// could spare. `None` until the engine has set it; nothing once the
+  /// unit is squeezed.
+  pub grant: Option<u64>,
+
+  /// Memory: `memory.swap.current` at L1 or the last top-up, bytes.
   pub swap: Option<u64>,
 
   /// Memory: `memory.swap.max` at L1, bytes ([`INFINITY`] for `max`).
@@ -91,6 +100,16 @@ pub struct Basis {
 
   /// I/O: mean (read, write) bytes/s per device.
   pub io: Vec<(DevNo, u64, u64)>,
+}
+
+impl Basis {
+  /// The memory L1 value: the size at the last budget plus the budget.
+  /// The squeeze rungs are shares of it.
+  pub fn memory_l1(&self) -> Option<u64> {
+    self
+      .memory
+      .map(|m| m.saturating_add(self.grant.unwrap_or(0)))
+  }
 }
 
 /// The limits a set of levels adds up to. `None` and empty mean "leave as
@@ -131,12 +150,14 @@ pub struct Limits {
   /// The memory clamp: `MemoryHigh` never goes below this, bytes.
   pub memory_floor: u64,
 
+  /// rgd never sets `MemoryHigh` below this, bytes, on any rung. A limit
+  /// under it pins an app that is only starting, and frees next to
+  /// nothing.
+  pub memory_min: u64,
+
   /// Room left above the footprint at L1 before the swap cap binds,
   /// bytes.
   pub memory_slack: u64,
-
-  /// Cap swap on the memory rungs (not for the focused app).
-  pub swap_cap: bool,
 
   /// I/O weights mean something (io.cost or BFQ on the device).
   pub io_weight_works: bool,
@@ -181,7 +202,7 @@ pub fn desired(level: [u8; 3], basis: &Basis, lim: &Limits) -> Desired {
   d.kill = cpu >= 6 && lim.kill_ok;
 
   if mem >= 1
-    && let Some(l1) = basis.memory
+    && let Some(l1) = basis.memory_l1()
   {
     let share = match mem {
       1 => 1.0,
@@ -189,15 +210,16 @@ pub fn desired(level: [u8; 3], basis: &Basis, lim: &Limits) -> Desired {
       _ => 0.6,
     };
 
-    let high = ((l1 as f64 * share) as u64).max(lim.memory_floor);
+    let high = ((l1 as f64 * share) as u64)
+      .max(lim.memory_floor)
+      .max(lim.memory_min);
 
     d.memory_high = Some(high);
 
     // Swap may take what the squeeze pushes out, and the slack, but no
-    // more: the footprint stays where it was at L1.
-    if lim.swap_cap
-      && let Some(swap) = basis.swap
-    {
+    // more: the footprint stays within its L1 value. Room to grow is
+    // given as RAM, in the budget, where the cgroup is charged for it.
+    if let Some(swap) = basis.swap {
       let cap = swap
         .saturating_add(l1.saturating_sub(high))
         .saturating_add(lim.memory_slack)
@@ -246,7 +268,7 @@ pub fn describe(r: Resource, l: u8) -> &'static str {
     (Resource::Cpu, 4) => "CPUQuota 25% of basis",
     (Resource::Cpu, 5) => "freeze",
     (Resource::Cpu, _) => "kill",
-    (Resource::Memory, 1) => "MemoryHigh = current, swap capped",
+    (Resource::Memory, 1) => "MemoryHigh = current + budget, swap capped",
     (Resource::Memory, 2) => "MemoryHigh 80% of L1",
     (Resource::Memory, 3) => "MemoryHigh 60% of L1",
     (Resource::Memory, _) => "freeze",
@@ -264,8 +286,8 @@ mod tests {
   /// Limits with nothing special.
   const LIM: Limits = Limits {
     memory_floor: 0,
+    memory_min: 0,
     memory_slack: 0,
-    swap_cap: false,
     io_weight_works: true,
     freeze_ok: false,
     kill_ok: false,
@@ -322,9 +344,41 @@ mod tests {
     );
   }
 
+  /// At L1 the limit is the size plus the budget, the squeeze rungs are
+  /// shares of that, and no rung goes under the minimum.
+  #[test]
+  fn memory_budget_and_minimum() {
+    let b = Basis {
+      memory: Some(1000 * MIB),
+      grant: Some(500 * MIB),
+      swap: Some(0),
+      swap_limit: Some(INFINITY),
+      ..Basis::default()
+    };
+    let lim = Limits {
+      memory_slack: 64 * MIB,
+      ..LIM
+    };
+    let at = |l: u8, lim: &Limits| desired([0, l, 0], &b, lim);
+
+    assert_eq!(at(1, &lim).memory_high, Some(1500 * MIB));
+    assert_eq!(at(1, &lim).memory_swap_max, Some(64 * MIB));
+    assert_eq!(at(2, &lim).memory_high, Some(1200 * MIB));
+    assert_eq!(at(2, &lim).memory_swap_max, Some(368 * MIB));
+
+    let min = Limits {
+      memory_min: 2000 * MIB,
+      ..lim
+    };
+
+    assert_eq!(at(1, &min).memory_high, Some(2000 * MIB));
+    assert_eq!(at(3, &min).memory_high, Some(2000 * MIB));
+    assert_eq!(at(3, &min).memory_swap_max, Some(64 * MIB));
+  }
+
   /// Swap is capped so the footprint stays at its L1 size: the squeeze
   /// may move pages to swap, and no more. Never above the unit's own
-  /// limit, and not at all without `swap_cap`. Caps round up to 16 MiB.
+  /// limit. Caps round up to 16 MiB.
   #[test]
   fn swap_follows_the_squeeze() {
     let b = Basis {
@@ -335,7 +389,6 @@ mod tests {
     };
     let lim = Limits {
       memory_slack: 64 * MIB,
-      swap_cap: true,
       ..LIM
     };
     let swap_max = |level: [u8; 3], b: &Basis, lim: &Limits| {
@@ -352,7 +405,6 @@ mod tests {
 
     assert_eq!(swap_max([0, 1, 0], &tight, &lim), Some(256 * MIB));
     assert_eq!(swap_max([0, 2, 0], &tight, &lim), None);
-    assert_eq!(swap_max([0, 1, 0], &b, &LIM), None);
   }
 
   /// Freeze and kill need their opt-ins.

@@ -2,7 +2,7 @@
 post_install() {
   systemctl --global enable rgd.service
   echo 'rgd starts with your next graphical session.'
-  echo 'Log out and back in so the user@.service drop-in takes effect.'
+  echo 'Log out and back in so the user manager drop-ins take effect.'
 }
 
 pre_remove() {

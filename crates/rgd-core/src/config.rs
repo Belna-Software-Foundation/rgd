@@ -209,10 +209,15 @@ pub struct CulpritConfig {
   /// Memory: how long the resource stays hot with nobody qualifying by
   /// growth before the largest resident consumer is taken instead, s.
   pub memory_fallback_after_s: u64,
+
+  /// I/O: the least throughput that qualifies, MiB/s. A large share of
+  /// next to nothing is not contention.
+  pub io_min_mib_s: u64,
 }
 
 impl Default for CulpritConfig {
-  /// Top 2, 25%, 2 s, max(64 MiB, 0.5% of RAM), fallback after 3 s.
+  /// Top 2, 25%, 2 s, max(64 MiB, 0.5% of RAM), fallback after 3 s,
+  /// I/O from 1 MiB/s.
   fn default() -> Self {
     CulpritConfig {
       top_k: 2,
@@ -221,6 +226,7 @@ impl Default for CulpritConfig {
       memory_min_growth_mib: 64,
       memory_min_growth_ram: 0.005,
       memory_fallback_after_s: 3,
+      io_min_mib_s: 1,
     }
   }
 }
@@ -332,6 +338,17 @@ pub struct MemoryConfig {
   #[serde(deserialize_with = "pct")]
   pub slack_share: f64,
 
+  /// The share of the spare memory nobody has claimed (`MemAvailable`
+  /// above the headroom reserve) that a unit gets as its budget at L1,
+  /// and again whenever the budget is used up (written as %). 0 stops a
+  /// unit where it is. The focused app always gets all of it.
+  #[serde(deserialize_with = "pct")]
+  pub grant_share: f64,
+
+  /// rgd never sets `MemoryHigh` below this share of RAM (written as %).
+  #[serde(deserialize_with = "pct")]
+  pub min_limit: f64,
+
   /// Turn the oomd guard off and let oomd take a squeezed unit.
   pub oomd_handoff: bool,
 
@@ -344,11 +361,14 @@ pub struct MemoryConfig {
 }
 
 impl Default for MemoryConfig {
-  /// max(64 MiB, 5%), guard on, swap routing on at 50 faults/s.
+  /// max(64 MiB, 5%), budgets of half the spare, no limit under 5% of
+  /// RAM, guard on, swap routing on at 50 faults/s.
   fn default() -> Self {
     MemoryConfig {
       slack_mib: 64,
       slack_share: 0.05,
+      grant_share: 0.5,
+      min_limit: 0.05,
       oomd_handoff: false,
       swap_routing: true,
       swap_routing_majfault_per_s: 50,
@@ -810,6 +830,16 @@ impl Config {
       self.culprit.memory_min_growth_ram,
     )?;
     share("memory.slack_share", self.memory.slack_share)?;
+
+    for (name, v) in [
+      ("memory.grant_share", self.memory.grant_share),
+      ("memory.min_limit", self.memory.min_limit),
+    ] {
+      if !(0.0..=1.0).contains(&v) {
+        return bad(format!("{name} must be in [0, 100]%, got {}%", v * 100.0));
+      }
+    }
+
     share(
       "baseline.session_memory_low",
       self.baseline.session_memory_low,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Locating cgroups: our own, a PID's, and the user manager's subtree.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,36 @@ pub fn leaves(root: &Path) -> Vec<PathBuf> {
   out
 }
 
+/// The nearest ancestor of `leaf`, below `root`, that has the control file
+/// `file`: the cgroup that accounts for `leaf` when `leaf` itself has no
+/// such file. A controller is only on for a cgroup's children while
+/// something there asks for it, so a leaf's I/O is often only counted a
+/// level or two up. `None` when nothing below `root` has the file.
+///
+/// `known` remembers which directories have it, across one walk.
+pub fn accounting_ancestor(
+  leaf: &Path,
+  root: &Path,
+  file: &str,
+  known: &mut HashMap<PathBuf, bool>,
+) -> Option<PathBuf> {
+  let mut dir = leaf.parent()?;
+
+  while dir != root && dir.starts_with(root) {
+    let has = *known
+      .entry(dir.to_owned())
+      .or_insert_with(|| dir.join(file).exists());
+
+    if has {
+      return Some(dir.to_owned());
+    }
+
+    dir = dir.parent()?;
+  }
+
+  None
+}
+
 /// Tests for cgroup path discovery.
 #[cfg(test)]
 mod tests {
@@ -165,5 +196,29 @@ mod tests {
       user_manager_root(Path::new("/sys/fs/cgroup/system.slice")),
       None
     );
+  }
+
+  /// A leaf without the file is accounted for by the nearest ancestor
+  /// that has it; the root itself never counts.
+  #[test]
+  fn finds_accounting_ancestor() {
+    let root =
+      std::env::temp_dir().join(format!("rgd-tree-{}", std::process::id()));
+    let leaf = root.join("a.slice/b.slice/c.service");
+    let other = root.join("x.scope");
+    let mut known = HashMap::new();
+
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(root.join("io.stat"), "").unwrap();
+    std::fs::write(root.join("a.slice/io.stat"), "").unwrap();
+
+    let found = accounting_ancestor(&leaf, &root, "io.stat", &mut known);
+    let none = accounting_ancestor(&other, &root, "io.stat", &mut known);
+
+    std::fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(found, Some(root.join("a.slice")));
+    assert_eq!(none, None);
   }
 }

@@ -89,8 +89,8 @@ pub struct Consumer {
   /// The leaf cgroup.
   pub path: PathBuf,
 
-  /// How much: CPU µs, I/O bytes, or memory bytes (growth scaled to the
-  /// window, or resident for the fallback).
+  /// How much: CPU µs, I/O bytes, or memory bytes of growth, each scaled
+  /// to the window; or resident memory for the fallback.
   pub amount: f64,
 
   /// Share of the system-wide amount, 0–1, where there is one (not for
@@ -120,6 +120,10 @@ pub struct Criteria {
 
   /// Memory: the least growth over the window, bytes.
   pub min_growth: f64,
+
+  /// I/O: the least bytes over the window. A large share of next to
+  /// nothing is not contention.
+  pub min_io: f64,
 }
 
 /// A consumer that qualified, with its rank (1-based).
@@ -213,15 +217,17 @@ impl Attributor {
           Resource::Io => FAULT_BYTES_IO,
           Resource::Cpu => 0.0,
         };
-        let refault = faults * per_fault * self.window_ns as f64 / span as f64;
+        let scale = self.window_ns as f64 / span as f64;
+        let refault = faults * per_fault * scale;
         let (amount, share) = if r == Resource::Memory {
           let growth = b as f64 - a as f64;
 
-          (growth * self.window_ns as f64 / span as f64, None)
+          (growth * scale, None)
         } else {
           let d = b.saturating_sub(a) as f64;
+          let share = sys_delta.filter(|s| *s > 0.0).map(|s| (d / s).min(1.0));
 
-          (d, sys_delta.filter(|s| *s > 0.0).map(|s| (d / s).min(1.0)))
+          (d * scale, share)
         };
 
         Some(Consumer {
@@ -304,7 +310,9 @@ pub fn qualify(
     .filter(|(_, x)| match r {
       Resource::Memory => x.amount >= c.min_growth && !x.refaulting(),
       Resource::Io => {
-        x.share.is_some_and(|s| s >= c.min_share) && !x.refaulting()
+        x.share.is_some_and(|s| s >= c.min_share)
+          && x.amount >= c.min_io
+          && !x.refaulting()
       }
       Resource::Cpu => x.share.is_some_and(|s| s >= c.min_share),
     })
@@ -409,6 +417,7 @@ mod tests {
       top_k: 2,
       min_share: 0.25,
       min_growth: 0.0,
+      min_io: 0.0,
     };
     let q = qualify(Resource::Cpu, &ranked, &c);
 
@@ -442,6 +451,7 @@ mod tests {
       top_k: 2,
       min_share: 0.25,
       min_growth: (64 * MIB) as f64,
+      min_io: 0.0,
     };
 
     assert_eq!(r[0].path, PathBuf::from("/grow"));
@@ -476,6 +486,7 @@ mod tests {
       top_k: 2,
       min_share: 0.25,
       min_growth: (64 * MIB) as f64,
+      min_io: 0.0,
     };
     let q = qualify(Resource::Memory, &r, &c);
 
@@ -550,5 +561,41 @@ mod tests {
 
     assert_eq!(at.latest(Path::new("/b")), None);
     assert_eq!(at.rank(Resource::Cpu).len(), 1);
+  }
+
+  /// I/O needs an amount as well as a share: most of next to nothing is
+  /// not contention. Amounts are scaled to the window.
+  #[test]
+  fn io_needs_an_amount() {
+    let io = |bytes: u64| Usage {
+      io_bytes: Some(bytes),
+      ..Usage::default()
+    };
+    let run = |per_s: u64| {
+      let mut at = Attributor::new(2 * S);
+
+      for i in 0..3u64 {
+        at.update(
+          i * S,
+          io(i * per_s * 2),
+          [(PathBuf::from("/a"), io(i * per_s))],
+        );
+      }
+
+      at.rank(Resource::Io)
+    };
+    let c = Criteria {
+      top_k: 2,
+      min_share: 0.25,
+      min_growth: 0.0,
+      min_io: (2 * MIB) as f64,
+    };
+    let trickle = run(4096);
+    let hog = run(50 * MIB);
+
+    assert_eq!(trickle[0].share, Some(0.5));
+    assert!(qualify(Resource::Io, &trickle, &c).is_empty());
+    assert_eq!(hog[0].amount, (100 * MIB) as f64);
+    assert_eq!(qualify(Resource::Io, &hog, &c).len(), 1);
   }
 }

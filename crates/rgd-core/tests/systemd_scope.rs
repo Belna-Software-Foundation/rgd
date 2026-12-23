@@ -13,7 +13,7 @@ use std::time::Duration;
 use rgd_core::cgroup::control;
 use rgd_core::enforce::props::{
   CPU_QUOTA, CPU_WEIGHT, CPU_WEIGHT_IDLE, INFINITY, IO_READ_BW, MEMORY_HIGH,
-  MEMORY_SWAP_MAX, write_cgroupfs,
+  MEMORY_SWAP_MAX, settle_unset, write_cgroupfs,
 };
 use rgd_core::enforce::{PropValue, Systemd};
 
@@ -105,9 +105,13 @@ async fn encodings() {
   assert_eq!(read(&path, "cpu.idle"), "0");
   assert_eq!(read(&path, "cpu.weight"), "20");
 
+  // Unsetting is not enough on its own: when nothing else in the slice
+  // asks for the cpu controller, systemd leaves the file as it was. The
+  // enforcer settles it, and so does this.
   sd.set(&s.name, &[set(CPU_WEIGHT, PropValue::U64(INFINITY))])
     .await
     .unwrap();
+  settle_unset(&path, CPU_WEIGHT, &PropValue::U64(INFINITY));
 
   assert_eq!(read(&path, "cpu.weight"), "100");
   assert_eq!(
@@ -125,6 +129,7 @@ async fn encodings() {
   sd.set(&s.name, &[set(CPU_QUOTA, PropValue::U64(INFINITY))])
     .await
     .unwrap();
+  settle_unset(&path, CPU_QUOTA, &PropValue::U64(INFINITY));
 
   assert_eq!(read(&path, "cpu.max"), "max 100000");
 

@@ -18,7 +18,7 @@ use super::ledger::{Ledger, unix_now};
 use super::props::{
   CPU_QUOTA, CPU_WEIGHT, CPU_WEIGHT_IDLE, INFINITY, IO_READ_BW, IO_WEIGHT,
   IO_WRITE_BW, MEMORY_HIGH, MEMORY_SWAP_MAX, PropValue, dev_path, files_for,
-  restore_file, write_cgroupfs,
+  restore_file, settle_unset, write_cgroupfs,
 };
 use super::restore::{Outcome, Restorer};
 use super::systemd::Systemd;
@@ -527,7 +527,11 @@ impl Enforcer {
 
       done = match &self.systemd {
         Some(sd) => match sd.put_back(&t.name, &list).await {
-          Ok(()) => Done::Systemd,
+          Ok(()) => {
+            settle_unset(path, prop, &orig);
+
+            Done::Systemd
+          }
           Err(e) => match write_cgroupfs(path, prop, &orig) {
             Ok(()) => Done::FellBack(e.to_string()),
             Err(w) => return Done::Failed(format!("{e}; then cgroupfs: {w}")),

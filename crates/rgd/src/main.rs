@@ -137,6 +137,9 @@ fn main() -> anyhow::Result<()> {
   }
 
   init_logging(args.json);
+
+  info!("rgd {} starting", env!("CARGO_PKG_VERSION"));
+
   lock_memory();
 
   let rt = tokio::runtime::Builder::new_current_thread()

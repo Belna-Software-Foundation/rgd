@@ -5,6 +5,13 @@
 //!
 //! A culprit out of reach is logged as such, and nobody else is blamed in
 //! its place; only the ones in reach go on to the policy engine.
+//!
+//! I/O is only counted per cgroup where the io controller is on, and
+//! systemd only switches it on in a slice while a unit there asks for it.
+//! A leaf without `io.stat` is covered by the nearest ancestor that has
+//! one. When that is a service or scope, it is an ordinary consumer. When
+//! it is a slice, rgd knows how much I/O comes from under it but not from
+//! whom: it is reported, and never acted on.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -15,7 +22,8 @@ use rgd_core::cgroup::control::process_count;
 use rgd_core::cgroup::unit::AppIdentity;
 use rgd_core::cgroup::usage::{mem_total, swap_used};
 use rgd_core::cgroup::{
-  CGROUP_ROOT, DeviceFilter, Placement, leaves, read_usage, user_manager_root,
+  CGROUP_ROOT, DeviceFilter, Placement, accounting_ancestor, leaves,
+  read_usage, user_manager_root,
 };
 use rgd_core::config::Config;
 use rgd_core::policy::{
@@ -118,6 +126,10 @@ pub struct Blame {
   /// Leaves that would qualify but are paging back in, per resource.
   refaulting: [HashSet<PathBuf>; 3],
 
+  /// Slices whose I/O is counted as a whole, because the cgroups under
+  /// them have no `io.stat`: consumers rgd can name but not act on.
+  opaque: HashSet<PathBuf>,
+
   /// Display names from `.desktop` files, by app id.
   names: HashMap<String, Option<String>>,
 }
@@ -184,12 +196,14 @@ impl Blame {
         top_k: c.top_k,
         min_share: c.min_share,
         min_growth: min_growth as f64,
+        min_io: ((c.io_min_mib_s << 20) * c.window_s) as f64,
       },
       window_s: c.window_s,
       fallback_after_ns: c.memory_fallback_after_s * SEC,
       culprits: Default::default(),
       no_growth_since: None,
       refaulting: Default::default(),
+      opaque: HashSet::new(),
       names: HashMap::new(),
     })
   }
@@ -209,9 +223,40 @@ impl Blame {
       }
     };
     let devices = &mut self.devices;
-    let samples = leaves(&root)
+    let mut samples: Vec<(PathBuf, Usage)> = leaves(&root)
       .into_iter()
-      .filter_map(|p| read_usage(&p, devices).ok().map(|u| (p, u)));
+      .filter_map(|p| read_usage(&p, devices).ok().map(|u| (p, u)))
+      .collect();
+    let mut known = HashMap::new();
+    let covering: HashSet<PathBuf> = samples
+      .iter()
+      .filter(|(_, u)| u.io_bytes.is_none())
+      .filter_map(|(p, _)| accounting_ancestor(p, &root, "io.stat", &mut known))
+      .collect();
+
+    self.opaque.clear();
+
+    for dir in covering {
+      let Ok(u) = read_usage(&dir, devices) else {
+        continue;
+      };
+      let unit = Placement::of(&root, &dir);
+      let slice = !unit.is_unit()
+        || unit.unit_name().is_none_or(|n| n.ends_with(".slice"));
+
+      if slice {
+        self.opaque.insert(dir.clone());
+      }
+
+      samples.push((
+        dir,
+        Usage {
+          io_bytes: u.io_bytes,
+          majfault: u.majfault,
+          ..Usage::default()
+        },
+      ));
+    }
 
     self.attributor.update(now, system, samples);
   }
@@ -322,7 +367,7 @@ impl Blame {
       .filter(|x| x.refaulting())
       .filter(|x| match r {
         Resource::Memory => x.amount >= c.min_growth,
-        _ => x.share.is_some_and(|s| s >= c.min_share),
+        _ => x.share.is_some_and(|s| s >= c.min_share) && x.amount >= c.min_io,
       })
       .cloned()
       .collect();
@@ -408,6 +453,7 @@ impl Blame {
     let reach: Vec<PathBuf> = found
       .iter()
       .map(|(q, _)| q.consumer.path.clone())
+      .filter(|p| !self.opaque.contains(p))
       .filter(|p| self.domain.reach(p) == Reach::Enforceable)
       .collect();
 
@@ -445,6 +491,33 @@ impl Blame {
     let reach = self.domain.reach(&c.path);
     let what = describe(r, c, basis, self.window_s);
     let rank = q.rank;
+
+    if self.opaque.contains(&c.path) {
+      let whose = if reach == Reach::Enforceable {
+        "it is one of rgd's enforcement slices, but without per-unit I/O \
+         accounting rgd cannot tell which app (install the rgd user.conf.d \
+         drop-in and log in again)"
+          .to_owned()
+      } else {
+        format!("out of reach ({})", reach.describe())
+      };
+
+      info!(
+        event = "culprit",
+        resource = r.as_str(),
+        rank,
+        cgroup,
+        reach = "unaccounted",
+        share = c.share,
+        amount = c.amount,
+        basis = basis.as_str(),
+        mono_ns = now,
+        "{head} culprit #{rank} is somewhere under {cgroup}: {what}; \
+         {whose}; nobody escalated in its place",
+      );
+
+      return;
+    }
 
     if reach != Reach::Enforceable {
       info!(
@@ -498,8 +571,9 @@ impl Blame {
         .enumerate()
         .map(|(i, c)| {
           let reach = self.domain.reach(&c.path);
+          let opaque = self.opaque.contains(&c.path);
           let target = match self.domain.target(&c.path, r) {
-            Some(t) if reach == Reach::Enforceable => {
+            Some(t) if reach == Reach::Enforceable && !opaque => {
               format!(" → {} ({})", t.name, t.via.as_str())
             }
             _ => String::new(),
@@ -509,7 +583,11 @@ impl Blame {
             "{}) {} [{}] {}{target}",
             i + 1,
             self.domain.short(&c.path),
-            reach.as_str(),
+            if opaque {
+              "unaccounted"
+            } else {
+              reach.as_str()
+            },
             describe(r, c, Basis::Share, self.window_s),
           )
         })

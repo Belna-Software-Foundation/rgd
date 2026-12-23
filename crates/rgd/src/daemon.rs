@@ -266,6 +266,10 @@ pub struct Daemon {
 
   /// Last pressure sample pushed to the API.
   last_api_push: u64,
+
+  /// Per resource: already logged, this episode, that the focused app
+  /// stalls on its own work and is left alone.
+  own_stall_noted: [bool; 3],
 }
 
 impl Daemon {
@@ -343,8 +347,13 @@ impl Daemon {
 
     startup::report_ancestors(&root, &manager);
     startup::report_coredump(ram);
+    startup::report_io_accounting(&manager, &cfg.enforce.slices);
 
-    info!("I/O weights: {io_desc}");
+    if io_weight_works {
+      info!("I/O weights: {io_desc}");
+    } else {
+      warn!(event = "io_weights", "I/O weights: {io_desc}");
+    }
 
     if sched_ext {
       info!(
@@ -451,6 +460,13 @@ impl Daemon {
     };
 
     info!(
+      "memory budgets: {:.0}% of the spare above the reserve (all of it for \
+       the focused app); no MemoryHigh under {} MiB",
+      cfg.memory.grant_share * 100.0,
+      ((ram as f64 * cfg.memory.min_limit) as u64) >> 20
+    );
+
+    info!(
       "thresholds: cpu {:.0}%, memory {:.0}%, io {:.0}% `some` over {} ms \
        (compositor: half); sampled every {} ms; calm after {} s quiet",
       hot.cpu * 100.0,
@@ -462,7 +478,7 @@ impl Daemon {
     );
 
     let d = Daemon {
-      engine: Engine::new(EngineConfig::from_config(&cfg)),
+      engine: Engine::new(EngineConfig::from_config(&cfg, ram)),
       cfg,
       opts,
       root,
@@ -499,6 +515,7 @@ impl Daemon {
       grace: HashMap::new(),
       api: Arc::new(Mutex::new(api::State::default())),
       last_api_push: 0,
+      own_stall_noted: [false; 3],
     };
 
     d.update_protected();
@@ -886,6 +903,71 @@ impl Daemon {
         || self.headroom.latest().available < 2 * self.headroom_lim.reserve)
   }
 
+  /// What the system can spare: `MemAvailable` above the reserve, bytes.
+  /// Nothing without the headroom reading.
+  ///
+  /// Read afresh: budgets are shares of it, and the fast loop's reading
+  /// can be half a second old, which is a GiB to a fast hog.
+  fn memory_spare(&self) -> u64 {
+    let Some(m) = &self.meminfo else {
+      return 0;
+    };
+
+    m.available()
+      .unwrap_or(self.headroom.latest().available)
+      .saturating_sub(self.headroom_lim.reserve)
+  }
+
+  /// Memory counts as hot only because it is draining fast: the session
+  /// isn't stalling, pages aren't being swapped back in, and there is
+  /// spare above the reserve.
+  fn drain_only(&self, spare: u64) -> bool {
+    self.headroom.is_pressing()
+      && spare > 0
+      && !self.swap_routed
+      && !self.hot[Resource::Memory.index()].is_hot()
+  }
+
+  /// Log, once per episode, that the focused app is itself the consumer
+  /// behind its own stall: it waits on its own work, and is left alone.
+  fn note_own_stall(
+    &mut self,
+    now: u64,
+    focused_hot: &[bool; 3],
+    culprits: &[Vec<Target>; 3],
+    focus: &HashSet<PathBuf>,
+  ) {
+    for r in Resource::ALL {
+      let i = r.index();
+
+      if !focused_hot[i] {
+        self.own_stall_noted[i] = false;
+
+        continue;
+      }
+
+      let Some(t) = culprits[i].iter().find(|t| focus.contains(&t.path)) else {
+        continue;
+      };
+
+      if self.own_stall_noted[i] {
+        continue;
+      }
+
+      self.own_stall_noted[i] = true;
+
+      info!(
+        event = "own_stall",
+        resource = r.as_str(),
+        target = t.name,
+        mono_ns = now,
+        "[{}] the focused app {} stalls on its own work: left alone",
+        r.label(),
+        t.name,
+      );
+    }
+  }
+
   /// Update swap routing: session I/O hot while it pages back in.
   fn update_swap_routing(&mut self, now: u64) {
     let stat = std::fs::read_to_string(self.session_dir.join("memory.stat"))
@@ -1017,6 +1099,14 @@ impl Daemon {
     }
 
     let focused = self.focused_paths(now);
+    let focus: HashSet<PathBuf> = self
+      .focus
+      .as_ref()
+      .map(|f| f.paths.clone())
+      .unwrap_or_default();
+
+    self.note_own_stall(now, &focused_hot, &culprits, &focus);
+
     let mut paths: HashSet<PathBuf> = self.engine.paths().into_iter().collect();
 
     paths.extend(culprits.iter().flatten().map(|t| t.path.clone()));
@@ -1040,6 +1130,7 @@ impl Daemon {
     }
 
     let (oomd_relax, oomd_hold) = self.oomd_guard(now);
+    let memory_spare = self.memory_spare();
     let ctx = Context {
       now,
       session_hot,
@@ -1057,6 +1148,9 @@ impl Daemon {
       swap_free: swap_free(),
       urgent: [false, self.headroom.is_pressing(), false],
       memory_short: self.memory_short(),
+      memory_spare,
+      drain_only: self.drain_only(memory_spare),
+      focus,
     };
     let events = self.engine.tick(&ctx);
 
@@ -1168,6 +1262,24 @@ impl Daemon {
           .await;
         }
       }
+      Event::Budget {
+        target,
+        room,
+        spare,
+        why,
+      } => info!(
+        event = "budget",
+        target = target.name,
+        room_mib = room >> 20,
+        spare_mib = spare >> 20,
+        why,
+        mono_ns = now,
+        "[mem] {}: may grow {} MiB more ({} MiB spare above the reserve): \
+         {why}",
+        target.name,
+        room >> 20,
+        spare >> 20
+      ),
       Event::Clamp { target, floor } => match floor {
         Some(f) => info!(
           event = "clamp",

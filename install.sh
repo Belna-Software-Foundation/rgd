@@ -9,8 +9,9 @@
 #   ./install.sh --dry-run       install and start, only logging what
 #                                rgd would do
 #   ./install.sh --with-dropins  also install the root drop-ins that give
-#                                session.slice a memory floor (re-login)
-#                                and cap the size of core dumps
+#                                session.slice a memory floor and
+#                                delegate I/O control (re-login), and cap
+#                                the size of core dumps
 #   ./install.sh --uninstall     stop rgd (which restores everything it
 #                                changed) and remove it
 #
@@ -24,6 +25,7 @@ dry_run=0
 dropins=0
 uninstall=0
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user.conf.d"
 env_file="${XDG_CONFIG_HOME:-$HOME/.config}/rgd/rgd.env"
 
 # Print a message to stderr and exit.
@@ -40,7 +42,7 @@ step() {
 
 # Print the usage block at the top of this file.
 usage() {
-  sed -n '4,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '4,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -77,7 +79,7 @@ if [[ $uninstall -eq 1 ]]; then
   systemctl --user disable --now rgd.service 2>/dev/null || true
 
   step "removing the unit and binaries"
-  rm -f "$unit_dir/rgd.service"
+  rm -f "$unit_dir/rgd.service" "$conf_dir/50-rgd.conf"
   systemctl --user daemon-reload
   sudo rm -f "$bin_dir/rgd" "$bin_dir/rgctl"
 
@@ -99,6 +101,10 @@ step "installing the user unit to $unit_dir"
 mkdir -p "$unit_dir"
 sed "s|/usr/bin/rgd|$bin_dir/rgd|" \
   "$repo/contrib/systemd/user/rgd.service" >"$unit_dir/rgd.service"
+
+step "turning on per-app I/O accounting in $conf_dir"
+install -Dm644 "$repo/contrib/systemd/user.conf.d/50-rgd.conf" -t "$conf_dir"
+echo "    applies to apps started after you next log in"
 
 if [[ $dropins -eq 1 ]]; then
   step "installing the root drop-ins to /etc/systemd"

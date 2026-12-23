@@ -16,12 +16,18 @@ rgctl status                  # what it changed and tracks
 Options (`./install.sh --help` lists them all):
 
 - `--with-dropins` also installs the root drop-ins that let
-  `session.slice` keep its memory floor, and one that caps core dumps at
-  1G so dumping a large crashed app can't stall the desktop. Recommended.
+  `session.slice` keep its memory floor and let rgd limit apps' I/O, and
+  one that caps core dumps at 1G so dumping a large crashed app can't
+  stall the desktop. Recommended: without the core dump cap, a crashing
+  multi-GB app can still lock the desktop up for minutes.
 - `--dry-run` starts rgd so it only logs what it would do. You can switch
   to this later by putting `RGD_ARGS=--dry-run` in
   `~/.config/rgd/rgd.env` and restarting the service.
 - `--uninstall` stops and removes rgd.
+
+Log out and back in afterwards. Some of what rgd needs only applies to a
+fresh session, and rgd's log says at startup what is still missing
+(`journalctl --user -u rgd -b | grep -E 'rgd .* starting|WARN'`).
 
 To install as a package instead, build it with `cargo deb -p rgd` or
 `contrib/PKGBUILD`. Packages always include the drop-ins. Use one or the

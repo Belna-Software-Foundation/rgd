@@ -68,6 +68,11 @@ assets = [
     "644",
   ],
   [
+    "../../contrib/systemd/user.conf.d/50-rgd.conf",
+    "usr/lib/systemd/user.conf.d/",
+    "644",
+  ],
+  [
     "../../contrib/systemd/system/rgd-iocost.service",
     "usr/lib/systemd/system/",
     "644",

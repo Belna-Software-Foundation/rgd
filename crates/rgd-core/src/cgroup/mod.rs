@@ -9,8 +9,8 @@ pub mod usage;
 pub mod xattr;
 
 pub use tree::{
-  CGROUP_ROOT, leaves, own_cgroup, parse_proc_cgroup, pid_cgroup,
-  user_manager_root,
+  CGROUP_ROOT, accounting_ancestor, leaves, own_cgroup, parse_proc_cgroup,
+  pid_cgroup, user_manager_root,
 };
 pub use unit::Placement;
 pub use usage::{DeviceFilter, Usage, read_usage};

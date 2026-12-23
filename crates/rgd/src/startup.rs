@@ -187,6 +187,38 @@ pub fn report_coredump(ram: u64) {
   }
 }
 
+/// Report whether the cgroups under the enforcement slices have I/O
+/// accounting. systemd only turns the io controller on inside a slice
+/// while some unit there asks for it, so without `DefaultIOAccounting=yes`
+/// in the user manager the apps have no `io.stat`: rgd then sees how much
+/// I/O a whole slice does, and cannot tell which app is doing it.
+pub fn report_io_accounting(manager: &Path, slices: &[String]) {
+  let blind: Vec<&str> = slices
+    .iter()
+    .filter(|s| {
+      std::fs::read_dir(manager.join(s)).is_ok_and(|rd| {
+        rd.flatten()
+          .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+          .any(|e| !e.path().join("io.stat").exists())
+      })
+    })
+    .map(String::as_str)
+    .collect();
+
+  if blind.is_empty() {
+    info!("per-unit I/O accounting is on in the enforcement slices");
+  } else {
+    warn!(
+      event = "io_unaccounted",
+      "no per-unit I/O accounting under {}: rgd cannot tell which app \
+       there does the I/O, so the I/O ladder has nobody to act on. \
+       Install the rgd user.conf.d drop-in (DefaultIOAccounting=yes) and \
+       log in again",
+      blind.join(", ")
+    );
+  }
+}
+
 /// A scalar property's value, `u64::MAX` when unreadable.
 async fn scalar(sd: &Systemd, unit: &str, prop: &str) -> u64 {
   match sd.get(unit, prop).await {

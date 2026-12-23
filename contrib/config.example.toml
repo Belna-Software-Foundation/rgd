@@ -38,6 +38,7 @@ window_s = 2
 memory_min_growth_mib = 64   # memory: growth per window, at least this …
 memory_min_growth_ram = 0.5  # … or this % of RAM, whichever is larger
 memory_fallback_after_s = 3  # then the largest resident consumer
+io_min_mib_s = 1             # I/O: under this, a share means nothing
 
 [ladder]
 basis_window_s = 3
@@ -57,6 +58,12 @@ entry_s = [1, 2, 10]                # L1 … L3
 [memory]
 slack_mib = 64              # clamp slack: at least this …
 slack_share = 5.0           # … or this % of the unit
+# Memory L1 is a budget: the unit may grow by this % of the spare memory
+# nobody has claimed (MemAvailable above headroom.reserve), and gets the
+# same share again when it has used it up. 0 stops it where it is. The
+# focused app always gets all of it.
+grant_share = 50.0
+min_limit = 5.0             # never set MemoryHigh below this % of RAM
 oomd_handoff = false        # true: no oomd guard, let oomd take the unit
 # Count the session's I/O stall as memory pressure while it swaps pages
 # back in (at least this many major faults per second). Provisional.

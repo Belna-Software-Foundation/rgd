@@ -204,6 +204,31 @@ doesn't back up (`no crossing seen`).
 Keep these runs out of `bench/results/`: rgd's presence and the missing
 ramp make them a different measurement.
 
+## Core dumps
+
+`bench/coredump.py` is a separate scenario, and needs no root. It starts
+a transient service in `app.slice` that fills `--gib` of memory with
+incompressible data and aborts, then measures the time until
+systemd-coredump is done and the `some` stall of `session.slice` and of
+the whole system over that time.
+
+```sh
+bench/coredump.py --gib 4 --cap none --runs 5   # what coredump.conf allows
+bench/coredump.py --gib 4 --cap 1G --runs 5     # as the rgd drop-in caps it
+```
+
+`--cap` sets `LimitCORE=` on the crashing service. systemd-coredump
+stores no more than the process's core limit, the same way it applies the
+limits in `coredump.conf`, so this compares caps without installing
+anything. The uncapped arm is the stall being measured: expect the
+desktop to stutter while it runs. Each run prints a JSON line. The cores
+are stored like any other and age out on their own; to remove them
+sooner, delete `/var/lib/systemd/coredump/core.python3*` as root.
+
+The stall is worst when memory is short and part of the process is in
+swap, which a run on an idle machine doesn't reproduce. For that, start
+the dump while `bench/memhog.py` holds most of the RAM.
+
 ## Output
 
 `bench/results/<UTC time>-arm<A|B|C>/` (gitignored) holds:

@@ -8,6 +8,11 @@
 //! - Step down when the limit stops binding (*slack*): one level after
 //!   `q`, all the way after `3q`. While it still binds, step down one
 //!   level as a probe once the victims have been calm for `q`.
+//! - Memory L1 is a budget: the unit's size plus its share of what the
+//!   system can spare above the headroom reserve. While it binds and
+//!   there is room, the budget is topped up; it is never lifted outright.
+//!   The budgets handed out never add up to more than the spare, so the
+//!   kernel holds the reserve between ticks, however fast a unit grows.
 //! - Hysteresis: re-escalating within the window after a step-down
 //!   doubles `q` (up to `q_max`) and remembers a stable level that the next
 //!   escalation jumps straight to. Ten calm minutes forget both.
@@ -171,11 +176,18 @@ pub struct EngineConfig {
 
   /// Memory clamp slack: MiB floor and share of the unit.
   pub slack: (u64, f64),
+
+  /// Memory budget: the share of the unclaimed spare a unit gets at L1
+  /// and at each top-up. 0 stops growth where the unit is.
+  pub grant_share: f64,
+
+  /// rgd never sets `MemoryHigh` below this, bytes.
+  pub min_limit: u64,
 }
 
 impl EngineConfig {
-  /// The engine settings in `cfg`.
-  pub fn from_config(cfg: &Config) -> Self {
+  /// The engine settings in `cfg`, on a machine with `ram` bytes.
+  pub fn from_config(cfg: &Config, ram: u64) -> Self {
     EngineConfig {
       cpu_entry: cfg.ladder.cpu.entry_s,
       memory_entry: cfg.ladder.memory.entry_s,
@@ -187,6 +199,8 @@ impl EngineConfig {
       forget_after_s: cfg.quiet.forget_after_s,
       untrack_after_s: cfg.quiet.untrack_after_s,
       slack: (cfg.memory.slack_mib, cfg.memory.slack_share),
+      grant_share: cfg.memory.grant_share,
+      min_limit: (ram as f64 * cfg.memory.min_limit) as u64,
     }
   }
 
@@ -256,6 +270,20 @@ pub struct Context {
   /// probe a step down on a memory limit that binds. Released, the unit
   /// would take what's left and trip headroom again.
   pub memory_short: bool,
+
+  /// What the system can spare right now, bytes: `MemAvailable` above the
+  /// headroom reserve. Memory budgets are shares of it.
+  pub memory_spare: u64,
+
+  /// Memory is hot only because it is draining fast: there is still
+  /// spare above the reserve and the session isn't stalling. Units get
+  /// budgets then; nobody is squeezed below what it holds.
+  pub drain_only: bool,
+
+  /// The focused target itself, without the grace period: whose pressure
+  /// the focused-app signal is. It is never escalated for that signal: an
+  /// app doing heavy I/O or CPU work stalls on its own work.
+  pub focus: HashSet<PathBuf>,
 }
 
 /// What happened to a target this tick.
@@ -277,6 +305,21 @@ pub enum Event {
 
     /// Why.
     why: String,
+  },
+
+  /// A memory budget was set, topped up or cut.
+  Budget {
+    /// The target.
+    target: Target,
+
+    /// The room it now has above its current size, bytes.
+    room: u64,
+
+    /// The spare it is a share of, bytes.
+    spare: u64,
+
+    /// Why.
+    why: &'static str,
   },
 
   /// The memory clamp started or stopped binding.
@@ -437,6 +480,32 @@ pub struct Engine {
 
   /// The last tick anything was hot.
   last_hot: u64,
+
+  /// Since when memory has been short for real (not only draining).
+  short_since: Option<u64>,
+}
+
+/// Who is stalling on resource `i` this tick, if anyone.
+fn victim(ctx: &Context, i: usize) -> Option<Victim> {
+  if ctx.session_hot[i] {
+    Some(Victim::Session)
+  } else if ctx.focused_hot[i] {
+    Some(Victim::Focused)
+  } else {
+    None
+  }
+}
+
+/// The culprits to act on for resource `i`: all of them for a session
+/// victim. For a focused-app victim, not the focused target itself: its
+/// stall is its own work, and throttling it would slow the app the signal
+/// is there to protect.
+fn acted_on(ctx: &Context, i: usize) -> impl Iterator<Item = &Target> {
+  let own = victim(ctx, i) == Some(Victim::Focused);
+
+  ctx.culprits[i]
+    .iter()
+    .filter(move |t| !(own && ctx.focus.contains(&t.path)))
 }
 
 impl Engine {
@@ -447,6 +516,7 @@ impl Engine {
       tracked: HashMap::new(),
       calm_since: [None; 3],
       last_hot: 0,
+      short_since: None,
     }
   }
 
@@ -490,8 +560,8 @@ impl Engine {
       return 0;
     };
     let room = match t.basis.swap_limit {
-      Some(limit) if self.swap_cap(t, ctx) => limit.saturating_sub(u.swap),
-      _ => u.swap_room,
+      Some(limit) => limit.saturating_sub(u.swap),
+      None => u.swap_room,
     };
     let headroom = ctx.swap_free.min(room);
     let floor = (u.anon_shmem + self.memory_slack(t)).saturating_sub(headroom);
@@ -501,17 +571,49 @@ impl Engine {
     floor.div_ceil(LIMIT_STEP) * LIMIT_STEP
   }
 
-  /// Whether `t`'s memory rungs cap swap: not for the focused app.
-  fn swap_cap(&self, t: &Tracked, ctx: &Context) -> bool {
-    !ctx.focused.contains(&t.target.path)
+  /// The share of the unclaimed spare `t`'s budget gets: all of it for
+  /// the focused target, the configured share for everyone else.
+  fn grant_share(&self, t: &Tracked, ctx: &Context) -> f64 {
+    if ctx.focused.contains(&t.target.path) {
+      1.0
+    } else {
+      self.cfg.grant_share
+    }
+  }
+
+  /// How far `t` can still grow under its memory L1 limit, bytes: spare
+  /// that is spoken for. Nothing on any other level.
+  fn room(&self, t: &Tracked, ctx: &Context) -> u64 {
+    if t.level[Resource::Memory.index()] != 1 || t.basis.grant.is_none() {
+      return 0;
+    }
+
+    let Some(u) = t.latest() else {
+      return 0;
+    };
+
+    self
+      .desired(t, ctx)
+      .memory_high
+      .map_or(0, |high| high.saturating_sub(u.memory))
+  }
+
+  /// A budget of `room` bytes above `memory`, with the limit it makes
+  /// rounded up to a step.
+  fn grant(memory: u64, room: u64) -> u64 {
+    if room == 0 {
+      return 0;
+    }
+
+    (memory + room).div_ceil(LIMIT_STEP) * LIMIT_STEP - memory
   }
 
   /// The limits `t`'s levels add up to.
   pub fn desired(&self, t: &Tracked, ctx: &Context) -> Desired {
     let lim = Limits {
       memory_floor: self.memory_floor(t, ctx),
+      memory_min: self.cfg.min_limit,
       memory_slack: self.memory_slack(t),
-      swap_cap: self.swap_cap(t, ctx),
       io_weight_works: ctx.io_weight_works,
       freeze_ok: ctx.freeze_ok,
       kill_ok: ctx.kill_ok.contains(&t.target.path),
@@ -587,6 +689,10 @@ impl Engine {
         t.basis.memory = u.as_ref().map(|u| u.memory);
         t.basis.swap = u.as_ref().map(|u| u.swap);
         t.basis.swap_limit = u.as_ref().map(|u| u.swap_max);
+
+        // The budget pass sets the grant for a unit entering at L1. One
+        // jumping straight to a squeeze rung gets none.
+        t.basis.grant = (to >= 2).then_some(0);
       }
       Resource::Io => {
         if let Some((a, b, span)) = t.window(window) {
@@ -667,9 +773,23 @@ impl Engine {
           t.basis.memory = None;
           t.basis.swap = None;
           t.basis.swap_limit = None;
+          t.basis.grant = None;
         }
         Resource::Io => t.basis.io.clear(),
       }
+    }
+
+    // Squeezing starts from what the unit holds, not from a budget it
+    // hasn't used.
+    if r == Resource::Memory
+      && from == 1
+      && to >= 2
+      && let Some(l1) = t.basis.memory_l1()
+    {
+      let held = t.latest().map_or(l1, |u| u.memory);
+
+      t.basis.memory = Some(l1.min(held));
+      t.basis.grant = Some(0);
     }
 
     if to < from {
@@ -694,6 +814,14 @@ impl Engine {
     let now = ctx.now;
     let mut events = Vec::new();
 
+    let m = Resource::Memory.index();
+
+    if ctx.session_hot[m] && !ctx.drain_only {
+      self.short_since.get_or_insert(now);
+    } else {
+      self.short_since = None;
+    }
+
     for r in Resource::ALL {
       let i = r.index();
       let calm = !ctx.session_hot[i] && !ctx.focused_hot[i];
@@ -710,6 +838,7 @@ impl Engine {
     self.escalate(ctx, &mut events);
     self.lift(ctx, &mut events);
     self.deescalate(ctx, &mut events);
+    self.budget(ctx, &mut events);
     self.forget(now);
     self.clamps(ctx, &mut events);
     self.untrack(ctx, &mut events);
@@ -721,8 +850,8 @@ impl Engine {
   fn record(&mut self, ctx: &Context) {
     let q = self.cfg.q_s * SEC;
 
-    for list in &ctx.culprits {
-      for t in list {
+    for i in 0..ctx.culprits.len() {
+      for t in acted_on(ctx, i) {
         self
           .tracked
           .entry(t.path.clone())
@@ -749,11 +878,7 @@ impl Engine {
 
     for r in Resource::ALL {
       let i = r.index();
-      let victim = if ctx.session_hot[i] {
-        Victim::Session
-      } else if ctx.focused_hot[i] {
-        Victim::Focused
-      } else {
+      let Some(victim) = victim(ctx, i) else {
         for t in self.tracked.values_mut() {
           t.qualifying_since[i] = None;
         }
@@ -761,7 +886,7 @@ impl Engine {
         continue;
       };
       let culprits: HashSet<&PathBuf> =
-        ctx.culprits[i].iter().map(|t| &t.path).collect();
+        acted_on(ctx, i).map(|t| &t.path).collect();
 
       for t in self.tracked.values_mut() {
         if culprits.contains(&t.target.path) {
@@ -795,7 +920,20 @@ impl Engine {
           continue;
         }
 
-        let since = t.qualifying_since[i].unwrap_or(now).max(t.level_since[i]);
+        // With spare left and the session not stalling, a budget is all
+        // a unit gets: it is squeezed only once memory is really short,
+        // and the entry time counts from then.
+        let squeeze = r == Resource::Memory && cur >= 1;
+
+        if squeeze && ctx.drain_only {
+          continue;
+        }
+
+        let short = self.short_since.filter(|_| squeeze).unwrap_or(0);
+        let since = t.qualifying_since[i]
+          .unwrap_or(now)
+          .max(t.level_since[i])
+          .max(short);
         let wait = self
           .cfg
           .entry_ns(r, if cur == 0 { entry(r, victim) } else { next });
@@ -941,6 +1079,18 @@ impl Engine {
           continue;
         }
 
+        // A binding budget is topped up while there is room (the budget
+        // pass). Lifting it outright would hand the unit everything that
+        // is left until the next tick.
+        let t = &self.tracked[&path];
+
+        if r == Resource::Memory
+          && t.level[i] == 1
+          && self.grant_share(t, ctx) > 0.0
+        {
+          continue;
+        }
+
         if waited(now, calm.max(since), q) {
           let to = self.tracked[&path].level[i] - 1;
 
@@ -955,6 +1105,163 @@ impl Engine {
         }
       }
     }
+  }
+
+  /// The budget pass, for units at memory L1.
+  ///
+  /// The invariant: the room all budgets leave never adds up to more than
+  /// the spare. Then no unit with a budget can take `MemAvailable` under
+  /// the reserve, whatever happens between two ticks. (Room a unit has
+  /// only because of the minimum limit is the exception: it can't be
+  /// taken back.)
+  ///
+  /// - Cut: when others have used the spare the budgets count on, every
+  ///   unused budget shrinks by the same factor. Lowering a limit the
+  ///   unit hasn't reached costs it nothing.
+  /// - Grant: a unit that just entered L1 gets its share of the spare
+  ///   nobody has claimed. Nothing while memory is really short.
+  /// - Top up: a unit whose budget binds gets a new share, as long as
+  ///   that is worth a bus call.
+  fn budget(&mut self, ctx: &Context, events: &mut Vec<Event>) {
+    let m = Resource::Memory.index();
+    let spare = ctx.memory_spare;
+    let least = self.cfg.slack.0 << 20;
+    let short = ctx.session_hot[m] && !ctx.drain_only;
+    let mut paths: Vec<PathBuf> = self
+      .tracked
+      .values()
+      .filter(|t| t.level[m] == 1)
+      .map(|t| t.target.path.clone())
+      .collect();
+
+    paths.sort_by_key(|p| (!ctx.focused.contains(p), p.clone()));
+
+    let rooms: Vec<u64> = paths
+      .iter()
+      .map(|p| self.room(&self.tracked[p], ctx))
+      .collect();
+    let claimed: u64 = rooms.iter().sum();
+    let free = self.cut(ctx, &paths, &rooms, events);
+    let mut free = free.unwrap_or(spare.saturating_sub(claimed));
+
+    for path in paths {
+      let t = &self.tracked[&path];
+      let share = self.grant_share(t, ctx);
+      let new = t.basis.grant.is_none();
+      let offer = if short {
+        0
+      } else {
+        (free as f64 * share) as u64
+      };
+      let top_up =
+        !new && offer >= least && self.binding(t, Resource::Memory, ctx);
+
+      if !new && !top_up {
+        continue;
+      }
+
+      let Some(u) = t.latest().cloned() else {
+        continue;
+      };
+      let before = self.room(t, ctx);
+      let Some(t) = self.tracked.get_mut(&path) else {
+        continue;
+      };
+
+      t.basis.memory = Some(u.memory);
+      t.basis.grant = Some(Self::grant(u.memory, offer));
+
+      if top_up {
+        t.basis.swap = Some(u.swap);
+      }
+
+      let t = &self.tracked[&path];
+      let room = self.room(t, ctx);
+
+      free = free.saturating_sub(room.saturating_sub(before));
+
+      if room > 0 {
+        events.push(Event::Budget {
+          target: t.target.clone(),
+          room,
+          spare,
+          why: if top_up {
+            "budget used up, room left: topped up"
+          } else {
+            "budget set"
+          },
+        });
+      }
+    }
+  }
+
+  /// Cut the budgets of `paths` (with the room each leaves, `rooms`) when
+  /// they add up to more than the spare. Returns the spare nobody has
+  /// claimed afterwards (none), or `None` when nothing was cut.
+  ///
+  /// Only room worth a bus call is cut, and only above the minimum limit.
+  /// A small overshoot is left alone, so a budget isn't re-set over the
+  /// bus for every few MiB the spare moves.
+  fn cut(
+    &mut self,
+    ctx: &Context,
+    paths: &[PathBuf],
+    rooms: &[u64],
+    events: &mut Vec<Event>,
+  ) -> Option<u64> {
+    let spare = ctx.memory_spare;
+    let least = self.cfg.slack.0 << 20;
+    let min = self.cfg.min_limit;
+    let cuttable = |e: &Self, p: &PathBuf, room: u64| {
+      let above_min = e.tracked[p].basis.memory_l1().is_some_and(|l| l > min);
+
+      room >= least && above_min
+    };
+    let (mut can, mut fixed) = (0u64, 0u64);
+
+    for (p, room) in paths.iter().zip(rooms) {
+      if cuttable(self, p, *room) {
+        can += room;
+      } else {
+        fixed += room;
+      }
+    }
+
+    let left = spare.saturating_sub(fixed);
+
+    if can <= left.saturating_add(least.max(can / 8)) {
+      return None;
+    }
+
+    let keep = left as f64 / can as f64;
+
+    for (path, room) in paths.iter().zip(rooms) {
+      if !cuttable(self, path, *room) {
+        continue;
+      }
+
+      let Some(memory) = self.tracked[path].latest().map(|u| u.memory) else {
+        continue;
+      };
+      let room = (*room as f64 * keep) as u64;
+      let Some(t) = self.tracked.get_mut(path) else {
+        continue;
+      };
+
+      t.basis.memory = Some(memory);
+      t.basis.grant = Some(Self::grant(memory, room));
+
+      let t = &self.tracked[path];
+
+      events.push(Event::Budget {
+        target: t.target.clone(),
+        room: self.room(t, ctx),
+        spare,
+        why: "others used the spare: budget cut",
+      });
+    }
+
+    Some(0)
   }
 
   /// After a long calm, reset `q` and forget stable levels.
@@ -1049,9 +1356,33 @@ mod tests {
   use super::*;
   use crate::policy::target::Via;
 
-  /// Defaults.
+  /// Defaults, with no minimum limit.
   fn engine() -> Engine {
-    Engine::new(EngineConfig::from_config(&Config::default()))
+    Engine::new(EngineConfig::from_config(&Config::default(), 0))
+  }
+
+  /// One GiB.
+  const GIB: u64 = 1 << 30;
+
+  /// A context at second `s` where memory is hot only because it drains:
+  /// `spare` bytes left above the reserve, and `t` the culprit.
+  fn draining(s: u64, t: &Target, mib: u64, spare: u64) -> Context {
+    let mut c = ctx(s, t, mem_usage(mib, INFINITY));
+
+    c.session_hot = [false, true, false];
+    c.urgent = [false, true, false];
+    c.drain_only = true;
+    c.memory_spare = spare;
+    c.culprits[1] = vec![t.clone()];
+
+    c
+  }
+
+  /// `MemoryHigh` rgd wants for `t` in `c`, MiB.
+  fn high_mib(e: &Engine, t: &Target, c: &Context) -> Option<u64> {
+    let tr = e.get(&t.path)?;
+
+    e.desired(tr, c).memory_high.map(|h| h >> 20)
   }
 
   /// A target.
@@ -1393,13 +1724,19 @@ mod tests {
     );
   }
 
-  /// A memory limit that binds isn't probed down while memory is short:
-  /// released, the hog would take what's left. With room, it is.
+  /// A memory L1 limit that binds is never lifted as a probe: released,
+  /// the hog would take what's left before the next tick. With budgets
+  /// off (`grant_share = 0`) it is probed as before, unless memory is
+  /// short.
   #[test]
-  fn no_memory_probe_while_short() {
+  fn binding_budget_is_not_lifted() {
     let t = target("hog");
-    let run = |short: bool| {
-      let mut e = engine();
+    let run = |share: f64, short: bool| {
+      let mut cfg = Config::default();
+
+      cfg.memory.grant_share = share;
+
+      let mut e = Engine::new(EngineConfig::from_config(&cfg, 0));
 
       for s in 0..30 {
         let high = if s == 0 { INFINITY } else { 1000 << 20 };
@@ -1417,13 +1754,210 @@ mod tests {
       level(&e, &t)[1]
     };
 
-    assert_eq!(run(true), 1);
-    assert_eq!(run(false), 0);
+    assert_eq!(run(0.5, false), 1);
+    assert_eq!(run(0.5, true), 1);
+    assert_eq!(run(0.0, true), 1);
+    assert_eq!(run(0.0, false), 0);
+  }
+
+  /// A fast grower caught with spare left gets half of it as a budget,
+  /// isn't squeezed while memory only drains, and is topped up with half
+  /// of what is left once the budget binds, down to a top-up too small to
+  /// be worth it.
+  #[test]
+  fn budget_is_a_share_of_the_spare() {
+    let mut e = engine();
+    let t = target("hog");
+    let c = draining(0, &t, 1024, 4 * GIB);
+    let events = e.tick(&c);
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+    assert_eq!(high_mib(&e, &t, &c), Some(3072));
+    assert!(events.iter().any(|ev| matches!(
+      ev,
+      Event::Budget { room, .. } if *room == 2 * GIB
+    )));
+
+    for s in 1..10 {
+      e.tick(&draining(s, &t, 1024 + s * 200, 4 * GIB - s * (200 << 20)));
+    }
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+
+    let mut c = ctx(10, &t, mem_usage(3072, 3072 << 20));
+
+    c.memory_spare = 2 * GIB;
+
+    let events = e.tick(&c);
+
+    assert_eq!(high_mib(&e, &t, &c), Some(4096));
+    assert!(events.iter().any(|ev| matches!(
+      ev,
+      Event::Budget { why, .. } if why.contains("topped up")
+    )));
+
+    for s in 11..60 {
+      let mut c = ctx(s, &t, mem_usage(4096, 4096 << 20));
+
+      c.memory_spare = 100 << 20;
+      e.tick(&c);
+    }
+
+    let c = ctx(60, &t, mem_usage(4096, 4096 << 20));
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+    assert_eq!(high_mib(&e, &t, &c), Some(4096));
+  }
+
+  /// A hog growing 2 GiB/s with 6 GiB to spare, the kernel holding it at
+  /// whatever limit rgd last set: it ends within 128 MiB of the reserve
+  /// line, never crosses it, and that takes a handful of limit changes.
+  #[test]
+  fn hog_fills_ram_up_to_the_reserve() {
+    let mut e = engine();
+    let t = target("hog");
+    let (start, spare_at_start) = (1024u64, 6 * 1024u64);
+    let (mut mib, mut high, mut changes) = (start, None::<u64>, 0);
+
+    for s in 0..40 {
+      let next = (mib + 2048).min(high.unwrap_or(u64::MAX));
+      let growing = next > mib;
+
+      mib = next;
+
+      let spare = (start + spare_at_start).saturating_sub(mib);
+      let limit = high.map_or(INFINITY, |h| h << 20);
+      let mut c = ctx(s, &t, mem_usage(mib, limit));
+
+      c.memory_spare = spare << 20;
+
+      if growing {
+        c.session_hot = [false, true, false];
+        c.urgent = [false, true, false];
+        c.drain_only = spare > 0;
+        c.culprits[1] = vec![t.clone()];
+      }
+
+      e.tick(&c);
+
+      let want = high_mib(&e, &t, &c);
+
+      if want != high {
+        changes += 1;
+        high = want;
+      }
+
+      assert!(mib <= start + spare_at_start, "reserve crossed at {s} s");
+    }
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+    assert!(mib >= start + spare_at_start - 128, "stopped at {mib} MiB");
+    assert!(changes <= 8, "{changes} limit changes");
+  }
+
+  /// Budgets never add up to more than the spare: the second unit gets a
+  /// share of what the first left. The focused app goes first and takes
+  /// all of it.
+  #[test]
+  fn budgets_add_up_to_no_more_than_the_spare() {
+    let a = target("a");
+    let b = target("b");
+    let run = |focused: Option<&Target>| {
+      let mut e = engine();
+      let mut c = draining(0, &a, 1024, 4 * GIB);
+
+      c.usage.insert(b.path.clone(), mem_usage(1024, INFINITY));
+      c.culprits[1].push(b.clone());
+
+      if let Some(f) = focused {
+        c.focused.insert(f.path.clone());
+      }
+
+      e.tick(&c);
+
+      (high_mib(&e, &a, &c), high_mib(&e, &b, &c))
+    };
+
+    assert_eq!(run(None), (Some(3072), Some(2048)));
+    assert_eq!(run(Some(&b)), (Some(1024), Some(5120)));
+  }
+
+  /// When others use the spare a budget counts on, the budget is cut to
+  /// what is left.
+  #[test]
+  fn budget_cut_when_the_spare_shrinks() {
+    let mut e = engine();
+    let t = target("hog");
+
+    e.tick(&draining(0, &t, 1024, 4 * GIB));
+
+    let c = draining(1, &t, 1024, 512 << 20);
+    let events = e.tick(&c);
+
+    assert_eq!(high_mib(&e, &t, &c), Some(1536));
+    assert!(events.iter().any(|ev| matches!(
+      ev,
+      Event::Budget { why, .. } if why.contains("cut")
+    )));
+  }
+
+  /// Once memory is really short, the squeeze starts from what the unit
+  /// holds, not from the budget it hasn't used, and its entry time counts
+  /// from when memory turned short.
+  #[test]
+  fn squeeze_starts_from_what_the_unit_holds() {
+    let mut e = engine();
+    let t = target("hog");
+
+    for s in 0..20 {
+      e.tick(&draining(s, &t, 1024, 4 * GIB));
+    }
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+
+    let short = |s: u64| {
+      let mut c = draining(s, &t, 2000, 0);
+
+      c.drain_only = false;
+
+      c
+    };
+
+    for s in 20..22 {
+      e.tick(&short(s));
+    }
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+
+    for s in 22..24 {
+      e.tick(&short(s));
+    }
+
+    assert_eq!(level(&e, &t), [0, 2, 0]);
+    assert_eq!(high_mib(&e, &t, &short(24)), Some(1600));
+  }
+
+  /// A unit caught while it is still starting isn't pinned at its
+  /// startup size: no limit goes under the minimum.
+  #[test]
+  fn small_unit_keeps_the_minimum() {
+    let mut e =
+      Engine::new(EngineConfig::from_config(&Config::default(), 16 * GIB));
+    let t = target("starting");
+    let mut c = ctx(0, &t, mem_usage(150, INFINITY));
+
+    c.session_hot = [false, true, false];
+    c.urgent = [false, true, false];
+    c.culprits[1] = vec![t.clone()];
+    e.tick(&c);
+
+    assert_eq!(level(&e, &t), [0, 1, 0]);
+    assert_eq!(high_mib(&e, &t, &c), Some(819));
   }
 
   /// rgd's own swap cap doesn't hold the squeeze back: the clamp counts
   /// swap room up to the unit's limit from before L1, and the cap grows
-  /// by what the squeeze pushes out. The focused app gets no swap cap.
+  /// by what the squeeze pushes out.
   #[test]
   fn swap_cap_moves_with_the_squeeze() {
     let mut e = engine();
@@ -1463,14 +1997,39 @@ mod tests {
     assert_eq!(tr.level[1], 3);
     assert_eq!(d.memory_high, Some(600 << 20));
     assert_eq!(d.memory_swap_max, Some(576 << 20));
+  }
 
-    let mut f = c.clone();
+  /// A focused app stalling on its own I/O is not escalated for it:
+  /// another app that qualifies still is, and a session victim still
+  /// puts the focused app on the ladder.
+  #[test]
+  fn focused_app_not_blamed_for_its_own_stall() {
+    let own = target("editor");
+    let other = target("indexer");
+    let tick = |e: &mut Engine, s: u64, session: bool| {
+      let mut c = ctx(s, &own, TargetUsage::default());
 
-    f.focused.insert(t.path.clone());
+      c.usage.insert(other.path.clone(), TargetUsage::default());
+      c.session_hot = [false, false, session];
+      c.focused_hot = [false, false, !session];
+      c.culprits[2] = vec![own.clone(), other.clone()];
+      c.focused.insert(own.path.clone());
+      c.focus.insert(own.path.clone());
+      e.tick(&c);
+    };
+    let mut e = engine();
 
-    let d = e.desired(tr, &f);
+    for s in 0..5 {
+      tick(&mut e, s, false);
+    }
 
-    assert_eq!(d.memory_swap_max, None);
-    assert_eq!(d.memory_high, Some(912 << 20));
+    assert!(e.get(&own.path).is_none());
+    assert_eq!(level(&e, &other)[2], 1);
+
+    for s in 5..10 {
+      tick(&mut e, s, true);
+    }
+
+    assert_eq!(level(&e, &own)[2], 1);
   }
 }

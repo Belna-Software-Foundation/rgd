@@ -1,8 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Optional: enable io.cost on the disk holding / so IOWeight means
-# something. With the NVMe default scheduler "none", I/O weights do nothing
-# without io.cost or BFQ. Uses the kernel's default cost model; ctrl=auto
-# lets the kernel pick the QoS parameters.
+# Optional and experimental: enable io.cost on the disk holding /. With
+# the NVMe default scheduler "none", I/O weights do nothing without
+# io.cost or BFQ.
+#
+# Not recommended as it stands. ctrl=auto lets the kernel pick the QoS
+# parameters, and for a fast SSD it picks no latency targets (rpct=0
+# wpct=0). io.cost then never slows anyone down, so the weights arbitrate
+# nothing, and on the main test machine the session's I/O tail was worse
+# with it than without (DECISIONS.md, 2026-12-05). rgd warns at startup
+# when it finds io.cost in this state and skips its I/O weight rung.
+# To make io.cost useful, write a model and QoS measured for the disk to
+# io.cost.model and io.cost.qos in place of the line below.
 #
 # The disk is found with `lsblk -s` (the device under / and its parents),
 # taking the first of type "disk", so partitions, LUKS and LVM all resolve

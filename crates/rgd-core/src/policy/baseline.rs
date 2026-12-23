@@ -148,6 +148,32 @@ pub fn iocost_devices(qos: &str) -> Vec<String> {
     .collect()
 }
 
+/// The value of `key=` on an `io.cost.qos` line, as a number.
+fn qos_value(line: &str, key: &str) -> Option<f64> {
+  line
+    .split_whitespace()
+    .find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+    .and_then(|v| v.parse().ok())
+}
+
+/// Devices with io.cost enabled and a latency target, from `io.cost.qos`
+/// text. With `rpct=0 wpct=0` (what `ctrl=auto` picks for a fast SSD)
+/// io.cost has no latency signal to slow anyone down for: against the
+/// stock cost model the device never looks saturated, and the weights
+/// arbitrate nothing.
+pub fn iocost_with_targets(qos: &str) -> Vec<String> {
+  qos
+    .lines()
+    .filter(|l| l.split_whitespace().any(|w| w == "enable=1"))
+    .filter(|l| {
+      ["rpct", "wpct"]
+        .iter()
+        .any(|k| qos_value(l, k).is_some_and(|v| v > 0.0))
+    })
+    .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+    .collect()
+}
+
 /// Block devices whose active scheduler is BFQ.
 pub fn bfq_devices() -> Vec<String> {
   let Ok(rd) = fs::read_dir("/sys/block") else {
@@ -168,15 +194,29 @@ pub fn bfq_devices() -> Vec<String> {
 pub fn io_weights(root: &Path) -> (bool, String) {
   let qos = fs::read_to_string(root.join("io.cost.qos")).unwrap_or_default();
   let cost = iocost_devices(&qos);
+  let aimed = iocost_with_targets(&qos);
   let bfq = bfq_devices();
 
   match (cost.is_empty(), bfq.is_empty()) {
-    (false, _) => (true, format!("io.cost enabled on {}", cost.join(", "))),
-    (true, false) => (true, format!("BFQ on {}", bfq.join(", "))),
+    (false, _) if !aimed.is_empty() => (
+      true,
+      format!("io.cost with latency targets on {}", aimed.join(", ")),
+    ),
+    (_, false) => (true, format!("BFQ on {}", bfq.join(", "))),
+    (false, true) => (
+      false,
+      format!(
+        "io.cost is on for {} with no latency targets (rpct=0 wpct=0): \
+         IOWeight arbitrates nothing, and the bench measured this as worse \
+         for the session than io.cost off. Give io.cost.qos real targets, \
+         or disable rgd-iocost.service",
+        cost.join(", ")
+      ),
+    ),
     (true, true) => (
       false,
-      "no io.cost and no BFQ: IOWeight does nothing (enable io.cost with \
-       rgd-iocost.service)"
+      "no io.cost and no BFQ: IOWeight does nothing, and the I/O ladder \
+       enters at its bandwidth rung"
         .to_owned(),
     ),
   }
@@ -255,5 +295,19 @@ mod tests {
     let qos = "259:0 enable=1 ctrl=auto rpct=0.00\n8:0 enable=0 ctrl=auto\n";
 
     assert_eq!(iocost_devices(qos), ["259:0"]);
+  }
+
+  /// io.cost only arbitrates with a latency target: the kernel's
+  /// automatic choice for a fast SSD has none.
+  #[test]
+  fn iocost_targets() {
+    let auto = "259:0 enable=1 ctrl=auto rpct=0.00 rlat=5000 wpct=0.00 \
+                wlat=5000 min=1.00 max=10000.00\n";
+    let tuned = "259:0 enable=1 ctrl=user rpct=95.00 rlat=5000 wpct=95.00 \
+                 wlat=10000 min=50.00 max=150.00\n\
+                 8:0 enable=0 ctrl=user rpct=95.00\n";
+
+    assert!(iocost_with_targets(auto).is_empty());
+    assert_eq!(iocost_with_targets(tuned), ["259:0"]);
   }
 }

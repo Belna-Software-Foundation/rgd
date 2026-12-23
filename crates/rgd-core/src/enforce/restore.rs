@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::ledger::Ledger;
-use super::props::{PropValue, restore_file, write_cgroupfs};
+use super::props::{PropValue, restore_file, settle_unset, write_cgroupfs};
 use super::systemd::Systemd;
 use crate::cgroup::control;
 use crate::cgroup::unit::Placement;
@@ -84,6 +84,32 @@ fn all_cgroups(dir: &Path) -> Vec<PathBuf> {
   out
 }
 
+/// The cgroup of unit `unit` under `manager`: the directory of that name.
+/// Unit names are unique within a manager.
+fn find_unit(manager: &Path, unit: &str) -> Option<PathBuf> {
+  let mut stack = vec![manager.to_owned()];
+
+  while let Some(dir) = stack.pop() {
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+      continue;
+    };
+
+    for e in entries.flatten() {
+      if !e.file_type().is_ok_and(|t| t.is_dir()) {
+        continue;
+      }
+
+      if e.file_name().to_str() == Some(unit) {
+        return Some(e.path());
+      }
+
+      stack.push(e.path());
+    }
+  }
+
+  None
+}
+
 impl Restorer<'_> {
   /// The display name of `path`: its unit name or child cgroup name.
   fn name(&self, path: &Path) -> String {
@@ -94,10 +120,14 @@ impl Restorer<'_> {
       .to_string()
   }
 
-  /// Set `props` on `unit` through systemd. Errors as text.
+  /// Set `props` on `unit` through systemd, then make the kernel agree
+  /// where systemd leaves an unset property's files alone
+  /// ([`settle_unset`]). `path`: the unit's cgroup, searched for under
+  /// the manager when not given. Errors as text.
   async fn set_systemd(
     &self,
     unit: &str,
+    path: Option<&Path>,
     props: &BTreeMap<String, PropValue>,
   ) -> Result<(), String> {
     let Some(sd) = self.systemd else {
@@ -106,7 +136,20 @@ impl Restorer<'_> {
     let list: Vec<(String, PropValue)> =
       props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
 
-    sd.put_back(unit, &list).await.map_err(|e| e.to_string())
+    sd.put_back(unit, &list).await.map_err(|e| e.to_string())?;
+
+    let found = match path {
+      Some(p) => Some(p.to_owned()),
+      None => find_unit(&self.manager, unit),
+    };
+
+    if let Some(p) = found {
+      for (prop, value) in &list {
+        settle_unset(&p, prop, value);
+      }
+    }
+
+    Ok(())
   }
 
   /// Restore one cgroup that carries breadcrumbs.
@@ -156,7 +199,7 @@ impl Restorer<'_> {
           .collect(),
       };
       let via_systemd = match &unit {
-        Some(u) => self.set_systemd(u, &originals).await,
+        Some(u) => self.set_systemd(u, Some(path), &originals).await,
         None => Err("not a unit".into()),
       };
 
@@ -217,7 +260,7 @@ impl Restorer<'_> {
     };
 
     match sd.load_state(unit).await.as_deref() {
-      Ok("loaded") => match self.set_systemd(unit, &entry.props).await {
+      Ok("loaded") => match self.set_systemd(unit, None, &entry.props).await {
         Ok(()) => {
           let _ = self.ledger.remove(unit);
 
